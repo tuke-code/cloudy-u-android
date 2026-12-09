@@ -154,6 +154,10 @@ private const val RECENT_MUTATION_MS = 45_000L
 
 private const val PAGE_SIZE = 50
 
+/** #2064 step 8: queued bodies and attachments brought per pending-ops run, and the attempts before one is dropped. */
+private const val FETCH_QUEUE_BATCH = 50
+private const val FETCH_QUEUE_MAX_ATTEMPTS = 20
+
 /** Messages per header page of the background full sync's backfill (#1768). */
 private const val FULL_SYNC_PAGE = 100
 
@@ -995,7 +999,32 @@ class MailRepository(
     private val mailCore: RustMailEngine? = null,
     /** #1869 v34: the `email_parts` index of stored inline image files (null in tests: files kept, not indexed). */
     private val emailPartDao: EmailPartDao? = null,
+    /** #2064 step 2: the persisted JMAP session per account (null in tests: every connect fetches, as before). */
+    private val jmapSessionDao: app.sterna.core.data.db.JmapSessionDao? = null,
+    /**
+     * #2064 step 3: the durable log of user actions not yet on the server (`pending_ops`). Null in tests that predate it:
+     * every action then keeps its earlier network-first path, unchanged.
+     */
+    val pendingOps: PendingOps? = null,
+    /** #2064 step 4: where the link meter keeps its measurements (null in tests: memory only). */
+    private val linkStatsStore: LinkStatsStore? = null,
+    /** #2064 step 5: the one ledger of content bytes across every store (null in tests: the body-only eviction of #1763). */
+    val contentLedger: ContentLedger? = null,
+    /** #2064 step 8: the stored bodies' text, searchable offline (null in tests). */
+    private val bodyIndex: BodyIndex? = null,
+    /** #2064 step 11: the weekly integrity check of sterna.db (null in tests). */
+    private val integrity: MailIntegrity? = null,
+    /** #2064 step 3: the observed side of `pending_ops` (the Outbox screen's failed and waiting actions). */
+    private val pendingOpDao: app.sterna.core.data.db.PendingOpDao? = null,
+    /** #2064 step 8: keywords, conversations and the fetch queue from the phone (`email_keywords`, `threads`, `fetch_queue`; null in tests). */
+    private val localReads: app.sterna.core.data.db.LocalReadsDao? = null,
 ) {
+    /**
+     * #2064 step 3: arms the app's `pending-ops` job (unique per account, CONNECTED, expedited) after an action was
+     * queued, with the delay before its first run. Set by the app layer at startup; the data module cannot see WorkManager.
+     */
+    var pendingOpsScheduler: ((accountId: String, delayMillis: Long) -> Unit)? = null
+
     /**
      * Schedules the WorkManager job that delivers an outbox item. Set by the app layer at startup: the data
      * module cannot reference the worker.
@@ -1026,8 +1055,15 @@ class MailRepository(
         val mailboxes: List<Mailbox> = emptyList(),
     )
 
+    /**
+     * #2064 step 2: one live context PER ACCOUNT (it was one slot, so the unified inbox walking two accounts paid the
+     * four start-up round trips at every alternation).
+     */
+    private val contexts = java.util.concurrent.ConcurrentHashMap<String, Context>()
+
+    /** #2064 step 2: set by any 401 invalidation; from then on this process fetches sessions instead of reusing stored ones. */
     @Volatile
-    private var context: Context? = null
+    private var storedSessionsBlocked = false
 
     /**
      * App-layer teardown for a folder the server has renumbered (#99). Without it the next push pass diffs
@@ -1102,9 +1138,25 @@ class MailRepository(
 
     private fun recentlyMutatedIds(accountId: String): List<String> {
         val prefix = "$accountId:"
-        return recentlyMutated.keys
+        val pending = pendingProtectedIds(accountId)
+        return (recentlyMutated.keys
             .filter { it.startsWith(prefix) && isRecentlyMutatedKey(it) }
-            .map { it.removePrefix(prefix) }
+            .map { it.removePrefix(prefix) } + pending).distinct()
+    }
+
+    /**
+     * #2064 step 3 (design B.7.3): the ids with a user action not yet acknowledged, read from `pending_ops`, so a server
+     * echo older than the action never overwrites it, also after a process restart. [recentlyMutated] stays as the short
+     * in-memory guard for the ack-to-echo gap. Read once per projection (a snapshot); an action taken meanwhile is in
+     * [recentlyMutated] already.
+     */
+    private fun pendingProtectedIds(accountId: String): Set<String> =
+        pendingOps?.let { ops -> runCatching { ops.protectedIds(accountId) }.getOrNull() }.orEmpty()
+
+    /** The projection's protection rule: the in-memory guard OR a durable pending op ([pendingProtectedIds]). */
+    private fun protectionOf(accountId: String): (String) -> Boolean {
+        val pending = pendingProtectedIds(accountId)
+        return PendingProtection.rule(pending) { isRecentlyMutated(accountId, it) }
     }
 
     /**
@@ -1163,13 +1215,31 @@ class MailRepository(
         val fetched = plan.chunked(JMAP_BACKLOG_CHUNK).flatMap { client.getEmailsByIds(session, accountId, it, auth) }
         if (fetched.isNotEmpty()) {
             checkAccountStillConfigured(localAccountId, accountStore.accounts().map { it.id })
-            emailDao.upsertAll(fetched.map { it.toEntity(localAccountId, mailboxId) })
+            // #2064 walk: filed by the core's rule, never under the folder paged: a message also in the Inbox paged in a
+            // label was re-filed under the label, which cleared its label memberships (upsertAll) for good.
+            emailDao.upsertAll(windowEntities(localAccountId, mailboxId, fetched))
         }
         android.util.Log.i(
             "MailSync",
             "inbox backlog $localAccountId/$mailboxId: server ${serverIds.size}, cached ${cached.size}, +${fetched.size}",
         )
         return window.copy(fetchedIds = window.fetchedIds + fetched.map { it.id })
+    }
+
+    /**
+     * #2064 step 6: the core pass sized by the measured link and its declared cost ([SyncScheduler.plan]): no raw prefetch
+     * on a metered link, a delta only for a refresh on a weak link of an account the core already holds.
+     */
+    private suspend fun corePassPlan(session: JmapSession, localAccountId: String, interactive: Boolean): CorePassPlan {
+        val held = interactive && runCatching { mailCore?.storedAccounts().orEmpty().contains(localAccountId) }.getOrDefault(false)
+        return SyncScheduler.plan(
+            conditions = prefetchConditions(),
+            // Null until measured: an unknown link keeps the raw prefetch (the walk of 2026-12-09 found none without it).
+            link = linkMeter.stats(linkKey())?.ewmaBytesPerSec?.let { LinkClass.of(it) },
+            interactive = interactive,
+            accountHeld = held,
+            serverBatch = session.getBatchSize(),
+        ).also { android.util.Log.i("MailCore", "pass plan $localAccountId: $it") }
     }
 
     /** One core pass of a mailbox: what landed and left, and whether the store has walked the whole mailbox ([RustMailEngine.Projection.complete]). */
@@ -1194,11 +1264,14 @@ class MailRepository(
         // Outside the try: a signed-out account's refusal must reach the caller, never become "fall back to Kotlin".
         checkAccountStillConfigured(localAccountId, accountStore.accounts().map { it.id })
         return try {
-            core.sync(client, session, accountId, auth, localAccountId, budgetMs, coalesceMs = RustMailEngine.COALESCE_MS)
+            core.sync(
+                client, session, accountId, auth, localAccountId, budgetMs, coalesceMs = RustMailEngine.COALESCE_MS,
+                plan = corePassPlan(session, localAccountId, interactive = true),
+            )
             // Any mailbox (not only the Inbox): the filing rule ([FolderFiling]) keeps a message in two mailboxes in one place.
             val p = core.projectMailbox(
                 localAccountId, mailboxId, emailDao,
-                isProtected = { isRecentlyMutated(localAccountId, it) },
+                isProtected = protectionOf(localAccountId),
                 beforeWrite = { checkAccountStillConfigured(localAccountId, accountStore.accounts().map { it.id }) },
             )
             runCatching { emailDao.deleteAllOrphanMemberships() } // #1837: no membership outlives its message
@@ -1266,21 +1339,31 @@ class MailRepository(
         ColdStart.awaitRows() // #1952 cold start: the core's pass talks to the server, so it waits for the painted rows too
         ColdStart.network("core")
         val known = accountStore.accounts().map { it.id }.toSet()
-        core.storedAccounts().filter { it !in known }.forEach { core.dropAccount(it) }
+        core.storedAccounts().filter { it !in known }.forEach {
+            core.dropAccount(it)
+            // #2064 step 3: the account left the app: its projection cursors and its unsent actions go with it.
+            runCatching { emailDao.dropProjectionCursors(it) }
+            runCatching { withContext(Dispatchers.IO) { pendingOps?.dropAccount(it) } }
+            runCatching { withContext(Dispatchers.IO) { contentLedger?.dropAccount(it) } }
+            runCatching { withContext(Dispatchers.IO) { localReads?.dropAccount(it) } }
+        }
         checkAccountStillConfigured(credentials.id, known)
         val auth = jmapAuth(credentials)
         val session = client.fetchSession(Jmap.sessionUrlFor(credentials.server), auth)
         val accountId = jmapAccountIdFor(credentials, session)
         val mailboxes = client.getMailboxes(session, accountId, auth)
         val inbox = mailboxes.firstOrNull { it.role == "inbox" } ?: return null
-        val report = core.sync(client, session, accountId, auth, credentials.id, budgetMs)
+        val report = core.sync(
+            client, session, accountId, auth, credentials.id, budgetMs,
+            plan = corePassPlan(session, credentials.id, interactive = false),
+        )
         // Every folder's list rows are brought to the store (Inbox first), each within the same never-blank rules.
         var added = 0
         var removed = 0
         for (box in listOf(inbox) + mailboxes.filter { it.id != inbox.id }) {
             val p = core.projectMailbox(
                 credentials.id, box.id, emailDao,
-                isProtected = { isRecentlyMutated(credentials.id, it) },
+                isProtected = protectionOf(credentials.id),
                 beforeWrite = { checkAccountStillConfigured(credentials.id, accountStore.accounts().map { it.id }) },
             )
             if (p.upserted.isNotEmpty()) onSyncChunkLanded(credentials.id, box.id)
@@ -1326,8 +1409,9 @@ class MailRepository(
                 // Never evict an id we just flagged/read locally: a delta from the pre-mutation
                 // query state can report it removed. Memoised so eviction and log cannot disagree.
                 val protectionVerdict = HashMap<String, Boolean>()
+                val protectionRule = protectionOf(localAccountId)
                 val isProtected: (String) -> Boolean = { id ->
-                    protectionVerdict.getOrPut(id) { isRecentlyMutated(localAccountId, id) }
+                    protectionVerdict.getOrPut(id) { protectionRule(id) }
                 }
                 val toRemove = deltaEvictions(queryChanges.removed, added, changes.destroyed, isProtected)
                 // "Gone from THIS folder" is not "gone": `deleteByIds` names no mailbox, so evicting
@@ -1865,7 +1949,8 @@ class MailRepository(
                             )
                         }
                         if (page.emails.isNotEmpty()) {
-                            emailDao.upsertAll(page.emails.map { it.toEntity(credentials.id, mailboxId) })
+                            // #2064 walk: filed by the core's rule (windowEntities), see the backlog page above.
+                            emailDao.upsertAll(windowEntities(credentials.id, mailboxId, page.emails))
                         }
                         // The collapsed list's rows are threads: keep fetching at the window edge
                         // until enough NEW rows land, bounded.
@@ -1891,7 +1976,8 @@ class MailRepository(
                                 anchorOffset = 1,
                             )
                             if (page.emails.isNotEmpty()) {
-                                emailDao.upsertAll(page.emails.map { it.toEntity(credentials.id, mailboxId) })
+                                // #2064 walk: filed by the core's rule (windowEntities), see the backlog page above.
+                            emailDao.upsertAll(windowEntities(credentials.id, mailboxId, page.emails))
                             }
                             fetches++
                         }
@@ -2081,6 +2167,27 @@ class MailRepository(
             coreIds = { acc -> core.searchIds(acc, query, limit) },
             load = { acc, chunk -> emailDao.emailsByIds(acc, chunk).map { it.toEmail() } },
         )
+    }
+
+    /**
+     * #2064 step 8: [query] answered from the phone only: the header index (subject, sender) and the body index, merged
+     * by id (header hits first, newest first within each), the starred filter from the flag column; a starred-only
+     * query is the flagged rows. Trash and Junk are left out as the server search leaves them out.
+     */
+    suspend fun localSearch(accountId: String, query: SearchQuery, limit: Int = LOCAL_SEARCH_LIMIT): List<Email> {
+        val words = listOf(query.text, query.from, query.subject, query.recipient).filter { it.isNotBlank() }.joinToString(" ")
+        val match = ftsMatch(words)
+        val found: List<Email> = if (match == null) {
+            if (!query.flagged) return emptyList()
+            emailDao.flaggedRows(accountId, limit).map { it.toEmail() }
+        } else {
+            val header = emailFtsDao.search(match, NOT_SEARCHED_ROLES, listOf(accountId), 1, limit).map { it.toEmail() }
+            val bodyIds = bodyIndex?.let { index -> withContext(Dispatchers.IO) { runCatching { index.search(match, listOf(accountId), limit) }.getOrNull() } }
+                .orEmpty().map { it.second }.filter { id -> header.none { it.id == id } }
+            header + byIdsChunked(bodyIds) { chunk -> emailDao.emailsByIds(accountId, chunk) }
+                .sortedByDescending { it.sortKey }.map { it.toEmail() }
+        }
+        return found.filter { !query.flagged || it.isFlagged }.take(limit)
     }
 
     private fun ftsMatch(query: String): String? {
@@ -2491,7 +2598,7 @@ class MailRepository(
         val accountId = jmapAccountIdFor(credentials, session)
 
         val mailboxes = client.getMailboxes(session, accountId, auth)
-        context = Context(
+        contexts[credentials.id] = Context(
             credentials = credentials,
             session = session,
             accountId = accountId,
@@ -2857,6 +2964,8 @@ class MailRepository(
         lazyInlineImages: Boolean = false,
     ): MessageBody {
         val openStart = System.nanoTime()
+        // #2064 step 5: the opened message's content is protected from eviction for a while and evicted last on ties.
+        contentLedger?.let { ledger -> bgScope.launch { runCatching { ledger.touch(credentials.id, emailId) } } }
         // A message decrypted earlier this process renders instantly (memory only, never persisted).
         decryptedCache.get(cryptoKey(credentials.id, emailId))?.let { entry ->
             // Read the row BEFORE the marking below is launched: this open reports the read state as
@@ -3220,6 +3329,135 @@ class MailRepository(
 
     /** #1869 a message the core store lacks is fetched into it in the BACKGROUND (never awaited by the reader): the next
      *  open finds its document stored. Fire and forget. */
+    // ── #2064 step 8: what the user asked for while the link could not bring it (design B.7.4) ──────────────────────
+
+    /**
+     * The reader's Miss with a header on the phone: the body is queued (`fetch_queue`) and the pending-ops job (any network,
+     * the user's own request) downloads it when a link is back, into the body store the next open reads first. Idempotent.
+     */
+    suspend fun queueBodyFetch(accountId: String, emailId: String) {
+        val dao = localReads ?: return
+        withContext(Dispatchers.IO) {
+            dao.enqueueFetch(
+                app.sterna.core.data.db.FetchQueueEntity(
+                    accountId, emailId, partKey = "", kind = app.sterna.core.data.db.FetchQueueEntity.KIND_BODY,
+                    blobId = null, partId = null, name = null, type = null, size = 0, createdMs = System.currentTimeMillis(),
+                    attempts = 0, lastError = null,
+                ),
+            )
+        }
+        armPendingOps(accountId)
+    }
+
+    /** An attachment tapped with no link: queued, downloaded by the pending-ops job into the file the next open reads first. */
+    suspend fun queueAttachmentFetch(accountId: String, emailId: String, part: EmailBodyPart): Boolean {
+        val dao = localReads ?: return false
+        val key = part.blobId ?: part.partId ?: return false
+        withContext(Dispatchers.IO) {
+            dao.enqueueFetch(
+                app.sterna.core.data.db.FetchQueueEntity(
+                    accountId, emailId, partKey = key, kind = app.sterna.core.data.db.FetchQueueEntity.KIND_ATTACHMENT,
+                    blobId = part.blobId, partId = part.partId, name = part.name, type = part.type, size = part.size,
+                    createdMs = System.currentTimeMillis(), attempts = 0, lastError = null,
+                ),
+            )
+        }
+        armPendingOps(accountId)
+        return true
+    }
+
+    /** What of ([accountId], [emailId]) waits in the fetch queue (the reader's "Downloading when a connection allows"). */
+    fun observeFetchQueue(accountId: String, emailId: String): Flow<List<app.sterna.core.data.db.FetchQueueEntity>> =
+        localReads?.observeQueued(accountId, emailId) ?: kotlinx.coroutines.flow.flowOf(emptyList())
+
+    /**
+     * The pending-ops job's second half: every queued body is fetched and stored, every queued attachment lands in the
+     * offline attachment file (resumable on JMAP) and the content ledger. A failure keeps its row with the attempt counted;
+     * a message the server no longer has leaves the queue. Answers how many were brought.
+     */
+    suspend fun drainFetchQueue(credentials: AccountCredentials): Int {
+        val dao = localReads ?: return 0
+        var done = 0
+        val rows = withContext(Dispatchers.IO) { dao.queuedFetches(FETCH_QUEUE_BATCH) }.filter { it.accountId == credentials.id }
+        for (row in rows) {
+            try {
+                when (row.kind) {
+                    app.sterna.core.data.db.FetchQueueEntity.KIND_BODY ->
+                        openMessage(credentials, row.emailId, markRead = false, lazyInlineImages = true)
+                    else -> storeQueuedAttachment(
+                        credentials, row.emailId,
+                        EmailBodyPart(partId = row.partId, blobId = row.blobId, size = row.size, type = row.type, name = row.name),
+                    )
+                }
+                withContext(Dispatchers.IO) { dao.fetched(row.accountId, row.emailId, row.partKey) }
+                done++
+            } catch (c: CancellationException) {
+                throw c
+            } catch (t: Throwable) {
+                val gone = t is MessageUnavailableException
+                withContext(Dispatchers.IO) {
+                    if (gone || row.attempts + 1 >= FETCH_QUEUE_MAX_ATTEMPTS) dao.fetched(row.accountId, row.emailId, row.partKey)
+                    else dao.fetchFailed(row.accountId, row.emailId, row.partKey, t.message ?: t.javaClass.simpleName)
+                }
+                if (t is java.io.IOException) break // the link went again: the rest waits for the next run
+            }
+        }
+        if (done > 0) android.util.Log.i("MailFetchQueue", "${credentials.id}: brought $done queued item(s)")
+        return done
+    }
+
+    private suspend fun storeQueuedAttachment(credentials: AccountCredentials, emailId: String, part: EmailBodyPart) {
+        val file = offlineAttachmentFile(credentials.id, emailId, part) ?: error("no offline attachment store")
+        if (file.isFile) return
+        val blobId = part.blobId
+        if (credentials.protocol != MailProtocol.IMAP && blobId != null) {
+            val ctx = connect(credentials)
+            withContext(Dispatchers.IO) {
+                client.downloadBlobToFile(
+                    ctx.session, ctx.accountId, blobId, part.type, part.name, ctx.auth, file,
+                    expectedSize = part.size.takeIf { it > 0 }, maxBytes = DownloadLimits.ATTACHMENT_MAX_BYTES,
+                )
+            }
+        } else {
+            val bytes = downloadAttachment(credentials, part, emailId)
+            withContext(Dispatchers.IO) {
+                file.parentFile?.mkdirs()
+                val tmp = java.io.File(file.path + ".part")
+                tmp.writeBytes(bytes)
+                if (!tmp.renameTo(file)) tmp.delete()
+            }
+        }
+        if (file.isFile) contentLedger?.let { ledger ->
+            val sortKey = emailDao.sortKeyOf(credentials.id, emailId) ?: System.currentTimeMillis()
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    ledger.record(credentials.id, emailId, ContentLedger.Kind.ATTACHMENT, file.name, file.length(), sortKey, ContentLedger.STORE_FILE, file.path)
+                }
+            }
+        }
+    }
+
+    /**
+     * "Load full message" (design B.5.5: a body cut to the link's value cap): the stored copy is dropped and the message
+     * read whole again. Only on a user tap; the reader keeps what it shows until the new body is in hand.
+     */
+    suspend fun reloadFullBody(credentials: AccountCredentials, emailId: String): MessageBody {
+        NoNetwork.check("reloadFullBody")
+        val stored = withContext(Dispatchers.IO) { emailBodyDao.byId(credentials.id, emailId) }
+        withContext(Dispatchers.IO) { emailBodyDao.deleteById(credentials.id, emailId) }
+        return try {
+            openMessage(credentials, emailId, markRead = false, lazyInlineImages = true)
+        } catch (t: Throwable) {
+            // No link after all: the cut copy goes back, the reader keeps what it showed.
+            if (stored != null) withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) { runCatching { emailBodyDao.upsert(stored) } }
+            throw t
+        }
+    }
+
+    /** The whole conversation from the phone, oldest first (`emails` by thread, no Thread/get); empty without a v41 store. */
+    suspend fun localThreadMembers(accountId: String, threadId: String): List<Email> =
+        localReads?.let { dao -> withContext(Dispatchers.IO) { dao.threadMembers(accountId, threadId) }.map { it.toEmail() } }.orEmpty()
+
     fun queueCoreFetch(credentials: AccountCredentials, emailId: String) {
         if (credentials.protocol == MailProtocol.IMAP) return
         bgScope.launch { runCatching { coreReaderFetched(credentials, emailId) } }
@@ -3311,6 +3549,18 @@ class MailRepository(
                 inlineState = InlineImageFiles.stateOf(email.inlineImageParts().mapNotNull { it.cid?.trim()?.trim('<', '>')?.takeIf(String::isNotEmpty) }, inlineImages),
             ),
         )
+        // #2064 step 5: the body enters the content ledger with its real bytes, right after its row.
+        contentLedger?.let { ledger ->
+            val sortKey = emailDao.sortKeyOf(accountId, emailId) ?: System.currentTimeMillis()
+            val bytes = app.sterna.core.data.db.storedBodyBytes(bodyJson, inlineJson, fragment)
+            withContext(Dispatchers.IO) {
+                runCatching { ledger.record(accountId, emailId, ContentLedger.Kind.BODY, "", bytes, sortKey, ContentLedger.STORE_ROOM) }
+            }
+        }
+        // #2064 step 8: the body's text becomes searchable on the phone (subject and sender already are).
+        bodyIndex?.let { index ->
+            withContext(Dispatchers.IO) { runCatching { index.put(accountId, emailId, BodyIndex.plainText(email.textContent(), email.htmlContent())) } }
+        }
         true
     }.getOrDefault(false)
 
@@ -3408,6 +3658,23 @@ class MailRepository(
     @Volatile
     var prefetchConditions: () -> PrefetchConditions = { PrefetchConditions.UNRESTRICTED }
 
+    /** #2064 step 4: the measured capacity of the link (design B.5.5), persisted in sterna.db `link_stats`. */
+    val linkMeter = LinkMeter(linkStatsStore)
+
+    /** The meter's key for the current network: its cost class only (no network name is stored). */
+    private fun linkKey(): String = if (prefetchConditions().unmetered) "unmetered" else "metered"
+
+    /** #2064 step 4: a prefetch pass sized by the link (the JMAP body path); the raw-source path keeps fixed batches. */
+    private fun prefetcherFor(port: BodyPrefetchPort, raw: Boolean): BodyPrefetcher {
+        if (raw) return BodyPrefetcher(port, prefetchConditions, prefetchGate)
+        val key = linkKey()
+        return BodyPrefetcher(
+            port, prefetchConditions, prefetchGate,
+            chunk = linkMeter.bodyChunk(key, PREFETCH_BATCH),
+            linkConcurrency = { linkMeter.classOf(key).concurrency },
+        )
+    }
+
     private val prefetchGate = kotlinx.coroutines.sync.Semaphore(PREFETCH_MAX_CONCURRENCY)
     private val prefetchRunning = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
     private val prefetchAgain = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
@@ -3459,7 +3726,7 @@ class MailRepository(
         // announced key to OpenKeychain, and an unopened Junk/Trash/Archive message must never plant one.
         if (mailboxDao.roleForId(credentials.id, mailboxId) != "inbox") return
         val t0 = System.nanoTime()
-        val result = BodyPrefetcher(bodyPrefetchPort(credentials, mailboxId), prefetchConditions, prefetchGate)
+        val result = prefetcherFor(bodyPrefetchPort(credentials, mailboxId), raw = false)
             .run(PrefetchTrigger.LIST_SYNC)
         android.util.Log.i(
             "MailPrefetch",
@@ -3489,7 +3756,7 @@ class MailRepository(
                 val ids = newer.zip(older).flatMap { listOf(it.first, it.second) } +
                     newer.drop(older.size) + older.drop(newer.size)
                 val t0 = System.nanoTime()
-                val result = BodyPrefetcher(bodyPrefetchPort(credentials, mailboxId, raw), prefetchConditions, prefetchGate)
+                val result = prefetcherFor(bodyPrefetchPort(credentials, mailboxId, raw), raw = raw)
                     .run(PrefetchTrigger.NEIGHBOUR, ids)
                 android.util.Log.i(
                     "MailPrefetch",
@@ -3558,7 +3825,7 @@ class MailRepository(
                     val t0 = System.nanoTime()
                     for ((group, isRaw) in listOf(inbox to false, raw to true)) {
                         if (group.isEmpty()) continue
-                        val result = BodyPrefetcher(bodyPrefetchPort(credentials, "", isRaw), prefetchConditions, prefetchGate)
+                        val result = prefetcherFor(bodyPrefetchPort(credentials, "", isRaw), raw = isRaw)
                             .run(trigger, group)
                         android.util.Log.i(
                             "MailPrefetch",
@@ -3579,10 +3846,15 @@ class MailRepository(
 
     private fun bodyPrefetchPort(credentials: AccountCredentials, mailboxId: String, raw: Boolean = false): BodyPrefetchPort {
         return object : BodyPrefetchPort {
-            override suspend fun missingNewest(limit: Int): List<String> =
-                emailDao.newestWithoutBody(
+            override suspend fun missingNewest(limit: Int): List<String> {
+                val ids = emailDao.newestWithoutBody(
                     credentials.id, mailboxId, offlineWindow.cutoffMillis(System.currentTimeMillis()) ?: Long.MIN_VALUE, limit,
                 )
+                // #2064 step 5 (T18): what the cap just evicted is not fetched again while usage is above the fill ceiling.
+                val ledger = contentLedger ?: return ids
+                val may = withContext(Dispatchers.IO) { runCatching { ledger.mayRefill(credentials.id, bodyCacheLimit.bytes) }.getOrNull() } ?: return ids
+                return ids.filter(may)
+            }
 
             override suspend fun missingAmong(ids: List<String>): List<String> {
                 val have = ids.chunked(500).flatMap { emailBodyDao.cachedIds(credentials.id, it) }.toSet()
@@ -3597,6 +3869,29 @@ class MailRepository(
     /** One batched Email/get for [ids] and every body written to the cache (the prefetch's only fetch). */
     private suspend fun fetchAndStoreBodies(credentials: AccountCredentials, ids: List<String>) {
         val ctx = connect(credentials)
+        // #2064 step 4 (design B.5.5): ONE Email/get per chunk carrying the bodies and every header (origin, Autocrypt),
+        // with its own deadline; each message stored as it is read, a cut response keeps the objects that arrived whole.
+        // The production wiring (the #2064 stores present); a repository built without them keeps the two-request path below.
+        if (pendingOps != null) {
+            val key = linkKey()
+            for (slice in ids.chunked(ctx.session.getBatchSize().coerceAtLeast(1))) {
+                val chunk = try {
+                    client.getEmailsWithBodyChunk(
+                        ctx.session, ctx.accountId, slice, ctx.auth,
+                        // Only a MEASURED weak link cuts bodies; an unknown one fetches them whole, as before.
+                        maxBodyValueBytes = linkMeter.stats(key)?.ewmaBytesPerSec?.let { SyncScheduler.bodyValueCap(LinkClass.of(it)) },
+                    )
+                } catch (e: java.io.IOException) {
+                    linkMeter.failure(key)
+                    throw e
+                }
+                MailTiming.log(slice.first(), "prefetch-email-chunk(${slice.size})", chunk.elapsedMs)
+                if (chunk.cut == null) linkMeter.success(key, chunk.bytes, chunk.elapsedMs) else linkMeter.failure(key, chunk.bytes, chunk.elapsedMs)
+                storeChunkBodies(credentials.id, chunk.emails)
+                chunk.cut?.let { throw it }
+            }
+            return
+        }
         val t0 = System.nanoTime()
         val emails = client.getEmailsWithBody(ctx.session, ctx.accountId, ids, ctx.auth)
         MailTiming.log(ids.first(), "prefetch-email-get(${ids.size})", (System.nanoTime() - t0) / 1_000_000)
@@ -3611,9 +3906,22 @@ class MailRepository(
         }
     }
 
+    /** #2064 step 4 (T14): each message of a chunk stored on its own (its own transaction), the origin header and the
+     *  Autocrypt key read from the headers that came in the same object. Ciphertext is never cached (openMessage's rule). */
+    internal suspend fun storeChunkBodies(accountId: String, emails: List<Email>) {
+        for (email in emails) {
+            val headers = email.headers.map { it.name to it.value }
+            runCatching { importAutocryptKey(headers, email.from.firstOrNull()?.email, { email.receivedAt }) }
+            val withOrigin = email.copy(originalSender = originalSenderHeaderOf(headers), headers = emptyList())
+            if (cryptoKindOf(withOrigin) != null) continue
+            persistBody(accountId, email.id, withOrigin, emptyMap())
+        }
+    }
+
     /** Drop the bodies outside the cache window and, past the per-account byte cap, the oldest ones (#1763).
      *  Headers stay (#1752). Offline attachments of the dropped messages go with them. */
     suspend fun evictBodies(accountId: String): Int = runCatching {
+        contentLedger?.let { return@runCatching evictContent(accountId, it) }
         val cutoff = offlineWindow.cutoffMillis(System.currentTimeMillis())
         val drop = planBodyEviction(emailBodyDao.bodyRows(accountId), cutoff, bodyCacheLimit.bytes)
         drop.chunked(500).forEach { emailBodyDao.deleteIds(accountId, it) }
@@ -3622,6 +3930,83 @@ class MailRepository(
         runCatching { emailPartDao?.deleteOrphans() }
         drop.size
     }.getOrDefault(0)
+
+    /**
+     * #2064 step 5 (design B.6): the 90-day / 3 GB rule over EVERY store, from the content ledger. The ledger is first
+     * brought to what the stores really hold (Room bodies, the files under the offline tree, the core's mail.db), then
+     * [ContentEvictor] plans the age pass and, over the cap, the cap pass; the Room part is one transaction, files are
+     * unlinked and core content deleted after it. Never on the main thread.
+     */
+    private suspend fun evictContent(accountId: String, ledger: ContentLedger): Int = withContext(Dispatchers.IO) {
+        val now = System.currentTimeMillis()
+        runCatching { ledger.reconcileRoomBodies(accountId) }
+        runCatching { ledger.reconcileFiles(accountId, contentFilesOf(accountId)) { id -> runBlockingSortKey(accountId, id) } }
+        mailCore?.takeIf { it.unavailableReason() == null }?.let { core ->
+            core.contentRows(accountId)?.let { rows -> runCatching { ledger.reconcileCore(accountId, rows) } }
+        }
+        // Content an unacknowledged user action refers to stays (the open message is protected through its lastOpenedMs).
+        val protectedIds = pendingProtectedIds(accountId)
+        val plan = ContentEvictor.plan(
+            ledger.storedRows(accountId), offlineWindow.cutoffMillis(now), bodyCacheLimit.bytes, protectedIds, now,
+        )
+        if (plan.isEmpty()) return@withContext 0
+        val applied = ledger.apply(accountId, plan)
+        // #2064 step 8: an evicted body's text leaves the search index; its header columns stay searchable.
+        bodyIndex?.let { index ->
+            plan.filter { it.row.kind == ContentLedger.Kind.BODY }.forEach { runCatching { index.remove(accountId, it.row.emailId) } }
+        }
+        applied.files.forEach { path ->
+            val f = java.io.File(path)
+            f.delete()
+            f.parentFile?.takeIf { it.isDirectory && (it.list()?.isEmpty() == true) }?.delete()
+        }
+        if (applied.coreIds.isNotEmpty()) mailCore?.evictContent(accountId, applied.coreIds)
+        runCatching { emailPartDao?.deleteOrphans() }
+        android.util.Log.i("MailCache", "$accountId: evicted ${plan.size} (${plan.count { it.reason == ContentLedger.Reason.AGE }} age, " +
+            "${plan.count { it.reason == ContentLedger.Reason.CAP }} cap), usage ${ledger.usage(accountId)} of ${bodyCacheLimit.bytes}")
+        plan.count { it.row.kind == ContentLedger.Kind.BODY }
+    }
+
+    /**
+     * #2064 step 11 (design B.4.7): the weekly check, run by the `mail-verify` job. Every account's content ledger is
+     * reconciled with the stores before its usage is compared. Returns the report line (counts only), or null without
+     * the check wired.
+     */
+    suspend fun runIntegrityCheck(): MailIntegrity.Report? {
+        val check = integrity ?: return null
+        val accounts = accountStore.accounts().map { it.id }
+        return withContext(Dispatchers.IO) {
+            check.run(
+                contentLedger, accounts,
+                reseedFts = { kotlinx.coroutines.runBlocking { emailFtsDao.seedFromEmails(NOT_SEARCHED_ROLES) } },
+                reconcile = { account ->
+                    contentLedger?.let { ledger ->
+                        ledger.reconcileRoomBodies(account)
+                        val files = kotlinx.coroutines.runBlocking { contentFilesOf(account) }
+                        ledger.reconcileFiles(account, files) { id -> runBlockingSortKey(account, id) }
+                    }
+                },
+            ).also { android.util.Log.i("MailDbHealth", "weekly ${it.line()}") }
+        }
+    }
+
+    private fun runBlockingSortKey(accountId: String, emailId: String): Long? =
+        kotlinx.coroutines.runBlocking { runCatching { emailDao.sortKeyOf(accountId, emailId) }.getOrNull() }
+
+    /** The files of [accountId]'s offline tree (attachments and inline images), with their kind from `email_parts`. */
+    private suspend fun contentFilesOf(accountId: String): List<ContentLedger.FileContent> {
+        val dir = attachmentAccountDir(accountId) ?: return emptyList()
+        val inline = runCatching { emailPartDao?.inlineFiles(accountId) }.getOrNull().orEmpty().toHashSet()
+        return (dir.listFiles() ?: return emptyList()).filter { it.isDirectory }.flatMap { emailDir ->
+            (emailDir.listFiles() ?: emptyArray()).filter { it.isFile && !it.name.endsWith(".part") }.map { f ->
+                ContentLedger.FileContent(
+                    emailId = emailDir.name,
+                    kind = if (f.path in inline || f.name in inline) ContentLedger.Kind.INLINE else ContentLedger.Kind.ATTACHMENT,
+                    partKey = f.name, bytes = f.length(), path = f.path,
+                )
+            }
+        }
+    }
 
     /** #1869 step 11: the offline read-state queue ([ReadStateQueue]), next to the app's files (memory only in tests). */
     private val readQueue = ReadStateQueue(offlineAttachmentsDir?.parentFile?.let { java.io.File(it, "pending-read-state.tsv") })
@@ -3635,6 +4020,14 @@ class MailRepository(
         markRecentlyMutated(credentials.id, emailId)
         val wasSeen = emailDao.seenOf(credentials.id, emailId)
         val mailboxId = emailDao.mailboxOf(credentials.id, emailId)
+        val ops = pendingOps
+        if (ops != null) {
+            // #2064 step 3: the row's `seen` and the `$seen` op in ONE transaction; the 500-entry file cap is gone.
+            withContext(Dispatchers.IO) { ops.setKeyword(credentials.id, emailId, PendingOps.SEEN, seen) }
+            adjustFolderUnreadOnRead(credentials.id, mailboxId, wasSeen, seen)
+            armPendingOps(credentials.id)
+            return
+        }
         emailDao.setSeen(credentials.id, emailId, seen)
         adjustFolderUnreadOnRead(credentials.id, mailboxId, wasSeen, seen)
         readQueue.put(credentials.id, emailId, seen)
@@ -3642,9 +4035,163 @@ class MailRepository(
     }
 
     /** Send [credentials]' queued read states, oldest first, through [setRead] (server first; the local half is then a
-     *  no-op). Stops at the first failure (offline); returns how many the server took. */
-    suspend fun flushReadQueue(credentials: AccountCredentials): Int =
-        readQueue.flush(credentials.id) { entry -> setRead(credentials, entry.emailId, entry.seen) }
+     *  no-op). Stops at the first failure (offline); returns how many the server took.
+     *  #2064 step 3: also moves the #1869 file into `pending_ops` (once) and replays the account's ops, so every sync pass
+     *  sends the user's actions before its delta. */
+    suspend fun flushReadQueue(credentials: AccountCredentials): Int {
+        // #2064 step 9: every sync pass first settles the account's interrupted sends (a link is up now).
+        runCatching { probeInterruptedSends(credentials) }
+        var sent = 0
+        if (pendingOps != null) {
+            importReadQueueOnce()
+            sent += runCatching { replayPendingOps(credentials).sent }.getOrDefault(0)
+        }
+        sent += readQueue.flush(credentials.id) { entry -> setRead(credentials, entry.emailId, entry.seen) }
+        return sent
+    }
+
+    /** #2064 step 9: what the server says about an interrupted send. */
+    enum class SendProbe { FOUND, NOT_FOUND, NO_ANSWER }
+
+    /**
+     * #2064 step 9 (design B.8 "Send"): an INTERRUPTED row (the process died mid-delivery) is asked about by its own
+     * Message-ID: found on the server = it went out, the row is done (no resend); not found = it is queued again; no
+     * answer (offline, a row without a Message-ID, IMAP, PGP) = it stays INTERRUPTED for the user, as before.
+     */
+    suspend fun probeInterrupted(item: app.sterna.core.data.db.OutboxEntity): SendProbe {
+        val messageId = item.messageId ?: return SendProbe.NO_ANSWER
+        if (item.pgpMode != null) return SendProbe.NO_ANSWER
+        val credentials = accountStore.credentials(item.accountId) ?: return SendProbe.NO_ANSWER
+        if (credentials.protocol == MailProtocol.IMAP) return SendProbe.NO_ANSWER
+        val found = runCatching {
+            val ctx = connect(credentials)
+            client.emailExistsByMessageId(ctx.session, ctx.accountId, messageId, ctx.auth)
+        }.getOrNull() ?: return SendProbe.NO_ANSWER
+        return OutboxProbe.settle(found, { deleteOutbox(item.id) }, {
+            val now = System.currentTimeMillis()
+            outboxDao.update(item.copy(state = OutboxState.QUEUED, attemptCount = 0, lastError = null, notBeforeMillis = now))
+            outboxScheduler?.schedule(item.id, 0)
+        })
+    }
+
+    /** #2064 step 9: [probeInterrupted] for every interrupted send of [credentials]. Returns how many were settled. */
+    suspend fun probeInterruptedSends(credentials: AccountCredentials): Int =
+        outboxDao.all().filter { it.accountId == credentials.id && it.state == OutboxState.INTERRUPTED }
+            .count { probeInterrupted(it) != SendProbe.NO_ANSWER }
+
+    private val readQueueImported = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    /** #2064 step 3 (T7): the #1869 `pending-read-state.tsv` becomes `$seen` ops, every line, then the file goes. */
+    private suspend fun importReadQueueOnce() {
+        val ops = pendingOps ?: return
+        if (!readQueueImported.compareAndSet(false, true)) return
+        val file = offlineAttachmentsDir?.parentFile?.let { java.io.File(it, "pending-read-state.tsv") }
+        withContext(Dispatchers.IO) { runCatching { ops.importReadQueue(file) } }
+    }
+
+    private val replayLocks = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.sync.Mutex>()
+
+    /** Arm the `pending-ops` job for [accountId], and try at once in the background (no caller ever waits on it). */
+    private fun armPendingOps(accountId: String) {
+        runCatching { pendingOpsScheduler?.invoke(accountId, 0L) }
+        val credentials = runCatching { accountStore.credentials(accountId) }.getOrNull() ?: return
+        bgScope.launch { runCatching { replayPendingOps(credentials) } }
+    }
+
+    /**
+     * #2064 step 3: send [credentials]' queued actions ([PendingOps.replay]). One replay per account at a time. Offline or
+     * on any transport failure the ops stay queued with their backoff; a 401 is rethrown for the caller's token refresh.
+     * IMAP accounts replay only their keyword ops, one STORE each.
+     */
+    suspend fun replayPendingOps(credentials: AccountCredentials): PendingOps.ReplayReport {
+        val ops = pendingOps ?: return PendingOps.ReplayReport(0, 0, 0, 0)
+        val lock = replayLocks.getOrPut(credentials.id) { kotlinx.coroutines.sync.Mutex() }
+        return lock.withLock {
+            withContext(Dispatchers.IO) {
+                if (ops.queued(credentials.id).isEmpty()) return@withContext PendingOps.ReplayReport(0, 0, 0, 0)
+                val server: PendingOps.Server = if (credentials.protocol == MailProtocol.IMAP) imapOpsServer(credentials) else {
+                    val ctx = try { connect(credentials) } catch (e: java.io.IOException) {
+                        return@withContext PendingOps.ReplayReport(0, 0, 0, ops.queued(credentials.id).size)
+                    }
+                    jmapOpsServer(ctx)
+                }
+                // #2064 folder ops first (design B.8): a folder created on the phone exists on the server, under its
+                // server id everywhere, before the moves into it are sent.
+                val folders = if (credentials.protocol == MailProtocol.IMAP) PendingOps.ReplayReport(0, 0, 0, 0) else ops.replayMailboxes(credentials.id, server)
+                if (folders.sent + folders.failed + folders.superseded + folders.retry > 0) {
+                    android.util.Log.i("PendingOps", "${credentials.id} folders: sent=${folders.sent} superseded=${folders.superseded} failed=${folders.failed} retry=${folders.retry}")
+                }
+                val report = ops.replay(credentials.id, server, object : PendingOps.Effects {
+                    override suspend fun serverGone(emailIds: List<String>) = pruneServerGone(credentials.id, emailIds)
+                    override suspend fun acknowledged(newState: String?, emailIds: List<String>) {
+                        emailIds.forEach { markRecentlyMutated(credentials.id, it) }
+                        val boxes = emailIds.mapNotNull { emailDao.mailboxOf(credentials.id, it) }.distinct()
+                        advanceEmailState(newState, credentials.id, *boxes.toTypedArray())
+                    }
+                })
+                runCatching { ops.pruneSuperseded() }
+                ops.nextDue(credentials.id)?.let { due ->
+                    runCatching { pendingOpsScheduler?.invoke(credentials.id, (due - System.currentTimeMillis()).coerceAtLeast(0)) }
+                }
+                if (report.sent + report.superseded + report.failed + report.retry > 0) {
+                    android.util.Log.i("PendingOps", "${credentials.id}: sent=${report.sent} superseded=${report.superseded} failed=${report.failed} retry=${report.retry}")
+                }
+                report
+            }
+        }
+    }
+
+    /** #2064 step 3: actions the server refused for good, for the Outbox screen (Retry / Discard). */
+    fun failedActionsFlow(): Flow<List<app.sterna.core.data.db.PendingOpEntity>> =
+        pendingOpDao?.observeFailed() ?: kotlinx.coroutines.flow.flowOf(emptyList())
+
+    /** #2064 step 3: how many actions wait for a connection (queued or in flight), for the Outbox screen. */
+    fun waitingActionsFlow(): Flow<Int> = pendingOpDao?.observeWaitingCount() ?: kotlinx.coroutines.flow.flowOf(0)
+
+    /** Put a refused action back in the queue (the user's Retry) and arm the replay. */
+    suspend fun retryFailedAction(accountId: String, id: Long) {
+        val ops = pendingOps ?: return
+        withContext(Dispatchers.IO) { ops.retryFailed(id) }
+        armPendingOps(accountId)
+    }
+
+    /** Drop a refused action (the user's Discard): its local change was already reverted when it failed. */
+    suspend fun discardFailedAction(id: Long) {
+        val ops = pendingOps ?: return
+        withContext(Dispatchers.IO) { ops.discardFailed(id) }
+    }
+
+    private fun jmapOpsServer(ctx: Context) = object : PendingOps.Server {
+        override suspend fun mailboxIdsOf(emailIds: List<String>) = client.mailboxIdsOf(ctx.session, ctx.accountId, emailIds, ctx.auth)
+        override suspend fun update(patches: Map<String, Map<String, Boolean?>>) =
+            client.emailSetPatches(ctx.session, ctx.accountId, patches, ctx.auth)
+        override val trashId: String? = ctx.rolesToMailboxId["trash"]
+        override val maxObjectsInSet: Int = ctx.session.setBatchSize()
+        override suspend fun setMailboxes(create: Map<String, Pair<String, String?>>, rename: Map<String, String>) =
+            client.setMailboxes(ctx.session, ctx.accountId, ctx.auth, create, rename)
+    }
+
+    /** IMAP: the keyword ops only (flags are per message there); each one STORE on the message's folder. */
+    private fun imapOpsServer(credentials: AccountCredentials) = object : PendingOps.Server {
+        override suspend fun mailboxIdsOf(emailIds: List<String>): Map<String, Set<String>> = emptyMap()
+        override suspend fun update(patches: Map<String, Map<String, Boolean?>>): app.sterna.core.jmap.model.EmailSetResult {
+            val done = mutableSetOf<String>()
+            val failed = mutableMapOf<String, String>()
+            for ((id, paths) in patches) {
+                val target = imapTarget(id)
+                if (target == null) { failed[id] = "invalidProperties"; continue }
+                for ((path, value) in paths) {
+                    val keyword = path.removePrefix("keywords/")
+                    val flag = when (keyword) { PendingOps.SEEN -> "\\Seen"; PendingOps.FLAGGED -> "\\Flagged"; else -> keyword }
+                    imap.setFlag(credentials, target.first, target.second, flag, value == true)
+                }
+                done += id
+            }
+            return app.sterna.core.jmap.model.EmailSetResult(null, done, failed)
+        }
+        override val trashId: String? = null
+        override val maxObjectsInSet: Int = PendingOps.MAX_SET
+    }
 
     suspend fun setRead(credentials: AccountCredentials, emailId: String, seen: Boolean) {
         markRecentlyMutated(credentials.id, emailId)
@@ -3740,6 +4287,13 @@ class MailRepository(
             emailDao.setFlagged(credentials.id, emailId, flagged)
             return
         }
+        // #2064 step 3: local first. The star and its `$flagged` op in one transaction; the server gets it from the replay
+        // (Email/set patch `keywords/$flagged`), now if a link is up, else when one returns. Nothing waits on the network.
+        pendingOps?.let { ops ->
+            withContext(Dispatchers.IO) { ops.setKeyword(credentials.id, emailId, "\$flagged", flagged) }
+            armPendingOps(credentials.id)
+            return
+        }
         val ctx = connect(credentials)
         val mb = emailDao.mailboxOf(credentials.id, emailId)
         val newState = try {
@@ -3801,6 +4355,12 @@ class MailRepository(
     suspend fun addToMailbox(credentials: AccountCredentials, emailId: String, mailboxId: String) {
         require(credentials.protocol != MailProtocol.IMAP) { "adding a mailbox needs JMAP" }
         markRecentlyMutated(credentials.id, emailId)
+        // #2064 step 3: local first (the membership row and a MAILBOX_PATCH op in one transaction).
+        pendingOps?.let { ops ->
+            withContext(Dispatchers.IO) { ops.patchMailboxes(credentials.id, emailId, add = setOf(mailboxId), remove = emptySet()) }
+            armPendingOps(credentials.id)
+            return
+        }
         val ctx = connect(credentials)
         val newState = client.addToMailbox(ctx.session, ctx.accountId, emailId, mailboxId, ctx.auth)
         advanceEmailState(newState, credentials.id, emailDao.mailboxOf(credentials.id, emailId))
@@ -3817,6 +4377,12 @@ class MailRepository(
     suspend fun removeFromMailbox(credentials: AccountCredentials, emailId: String, mailboxId: String) {
         require(credentials.protocol != MailProtocol.IMAP) { "removing a mailbox needs JMAP" }
         markRecentlyMutated(credentials.id, emailId)
+        // #2064 step 3: local first; the row is re-filed under a mailbox it is still in, never deleted (see above).
+        pendingOps?.let { ops ->
+            withContext(Dispatchers.IO) { ops.patchMailboxes(credentials.id, emailId, add = emptySet(), remove = setOf(mailboxId)) }
+            armPendingOps(credentials.id)
+            return
+        }
         val ctx = connect(credentials)
         val newState = client.removeFromMailbox(ctx.session, ctx.accountId, emailId, mailboxId, ctx.auth)
         advanceEmailState(newState, credentials.id, emailDao.mailboxOf(credentials.id, emailId))
@@ -3839,6 +4405,12 @@ class MailRepository(
         markRecentlyMutated(credentials.id, emailId)
         if (credentials.protocol == MailProtocol.IMAP) {
             imapTarget(emailId)?.let { (mb, uid) -> imap.setFlag(credentials, mb, uid, keyword, value) }
+            return
+        }
+        // #2064 step 3: local first, a SET_KEYWORD op (the keyword table of v39 will also show it locally).
+        pendingOps?.let { ops ->
+            withContext(Dispatchers.IO) { ops.setKeyword(credentials.id, emailId, keyword, value) }
+            armPendingOps(credentials.id)
             return
         }
         val ctx = connect(credentials)
@@ -3880,6 +4452,20 @@ class MailRepository(
             emailDao.deleteById(credentials.id, emailId)
             adjustCountsForRemoval(listOfNotNull(row), dest)
             return dest
+        }
+        // #2064 step 3: local first when the stored folder tree names the archive (role archive, else all); an account
+        // without one keeps the network path below, which may have to create the folder.
+        val storedArchive = pendingOps?.let { mailboxDao.idForRole(credentials.id, "archive") ?: mailboxDao.idForRole(credentials.id, "all") }
+        if (pendingOps != null && storedArchive != null) {
+            val source = row?.mailboxId ?: emailDao.mailboxOf(credentials.id, emailId)
+            if (source == storedArchive) return null
+            withContext(Dispatchers.IO) {
+                pendingOps.patchMailboxes(credentials.id, emailId, add = setOf(storedArchive), remove = setOfNotNull(source))
+            }
+            recentLocalMoves.mark(credentials.id, emailId)
+            adjustCountsForRemoval(listOfNotNull(row), storedArchive)
+            armPendingOps(credentials.id)
+            return storedArchive
         }
         val ctx = connect(credentials)
         val mb = row?.mailboxId ?: emailDao.mailboxOf(credentials.id, emailId)
@@ -3985,6 +4571,18 @@ class MailRepository(
             }
             emailDao.deleteById(credentials.id, emailId)
             adjustCountsForRemoval(listOfNotNull(moved), targetMailboxId)
+            return targetMailboxId
+        }
+        // #2064 step 3: local first. One MAILBOX_PATCH (add the target, remove the folder it leaves) and the re-filed row in
+        // one transaction: the row leaves this list and shows in the target at once, with or without a link.
+        pendingOps?.let { ops ->
+            val source = moved?.mailboxId ?: emailDao.mailboxOf(credentials.id, emailId)
+            withContext(Dispatchers.IO) {
+                ops.patchMailboxes(credentials.id, emailId, add = setOf(targetMailboxId), remove = setOfNotNull(source))
+            }
+            recentLocalMoves.mark(credentials.id, emailId)
+            adjustCountsForRemoval(listOfNotNull(moved), targetMailboxId)
+            armPendingOps(credentials.id)
             return targetMailboxId
         }
         val ctx = connect(credentials)
@@ -4117,6 +4715,23 @@ class MailRepository(
         // unified inbox does exactly that), and one shared source would clear a membership the
         // other messages never had while leaving theirs in place.
         val sources = rows.associate { it.id to it.mailboxId }
+        // #2064 step 3: local first when the phone holds every row of the selection: one MAILBOX_PATCH per message (its own
+        // source, the shared target) in the durable log, one undo group for the gesture; the replay sends them as one
+        // Email/set. A selection with a row the phone does not hold keeps the network path below.
+        val ops = pendingOps
+        if (ops != null && rows.map { it.id }.toSet().containsAll(emailIds)) {
+            val alreadyThere = rows.filter { it.mailboxId == target }.map { it.id }
+            val moving = rows.filter { it.mailboxId != target }
+            val group = "bulk-${System.nanoTime()}"
+            withContext(Dispatchers.IO) {
+                moving.forEach { ops.patchMailboxes(localAccountId, it.id, add = setOf(target), remove = setOf(it.mailboxId), undoGroup = group) }
+            }
+            moving.forEach { recentLocalMoves.mark(localAccountId, it.id) }
+            evictAlreadyThere(localAccountId, target, alreadyThere)
+            adjustCountsForRemoval(moving, target)
+            armPendingOps(localAccountId)
+            return BulkResult(emailIds.toSet(), emptySet(), dest = target)
+        }
         return runCatching { client.move(ctx.session, ctx.accountId, emailIds, target, ctx.auth, sources) }
             .map { result ->
                 val moved = emailIds.filter { it in result.done }.toSet()
@@ -4475,6 +5090,14 @@ class MailRepository(
     /** Create a folder, then refresh the cache. [name] and [parentId] are both Unicode — an IMAP folder
      *  id is its path DECODED from modified UTF-7 (#101) — so the encoding happens at the socket. */
     suspend fun createFolder(credentials: AccountCredentials, name: String, parentId: String? = null) {
+        // #2064 folder ops local first (JMAP): the folder is on the phone at once under a local id, the create is queued and
+        // replayed first (Mailbox/set with its creation id); mail moved into it meanwhile follows once it exists.
+        val ops = pendingOps
+        if (ops != null && credentials.protocol != MailProtocol.IMAP) {
+            withContext(Dispatchers.IO) { ops.createMailbox(credentials.id, PendingOps.newLocalMailboxId(), name.trim(), parentId) }
+            armPendingOps(credentials.id)
+            return
+        }
         if (credentials.protocol == MailProtocol.IMAP) {
             // IMAP nests by path; the parent's id is its full path.
             val path = if (parentId.isNullOrEmpty()) {
@@ -4505,6 +5128,12 @@ class MailRepository(
             refreshMailboxes(credentials)
             return newPath
         }
+        // #2064 folder ops local first (JMAP): the new name shows at once, the rename is queued and replayed.
+        pendingOps?.let { ops ->
+            withContext(Dispatchers.IO) { ops.renameMailbox(credentials.id, mailboxId, newName.trim()) }
+            armPendingOps(credentials.id)
+            return mailboxId
+        }
         val ctx = connect(credentials)
         client.renameMailbox(ctx.session, ctx.accountId, mailboxId, newName.trim(), ctx.auth)
         refreshMailboxes(credentials)
@@ -4514,6 +5143,11 @@ class MailRepository(
     /** Delete a folder AND its subfolders, deepest first (servers refuse to destroy a parent that still
      *  has children), plus their cached messages and watch flags. Children match on Unicode paths (#101). */
     suspend fun deleteFolder(credentials: AccountCredentials, mailboxId: String): List<String> {
+        // #2064: a folder created on the phone whose create never reached the server is deleted on the phone only.
+        if (pendingOps?.let { ops -> withContext(Dispatchers.IO) { ops.dropLocalMailbox(credentials.id, mailboxId) } } == true) {
+            accountStore.setFolderWatched(credentials.id, mailboxId, watched = false)
+            return listOf(mailboxId)
+        }
         val targets: List<String>
         if (credentials.protocol == MailProtocol.IMAP) {
             val folders = imap.listImapFolders(credentials)
@@ -4577,7 +5211,7 @@ class MailRepository(
         // THIS account's own folders by name, not the global mailbox cache — otherwise archiving a
         // non-current account's message would target the current account's Archive id, a silent no-op.
         val byName = archiveFolderByName(ctx.mailboxes) ?: return null
-        context = Context(ctx.credentials, ctx.session, ctx.accountId, ctx.auth, ctx.rolesToMailboxId + ("archive" to byName), ctx.mailboxes)
+        contexts[ctx.credentials.id] = Context(ctx.credentials, ctx.session, ctx.accountId, ctx.auth, ctx.rolesToMailboxId + ("archive" to byName), ctx.mailboxes)
         return byName
     }
 
@@ -4593,7 +5227,7 @@ class MailRepository(
                 ?: archiveFolderByName(mbs)
                 ?: throw err
         }
-        context = Context(ctx.credentials, ctx.session, ctx.accountId, ctx.auth, ctx.rolesToMailboxId + ("archive" to id), ctx.mailboxes)
+        contexts[ctx.credentials.id] = Context(ctx.credentials, ctx.session, ctx.accountId, ctx.auth, ctx.rolesToMailboxId + ("archive" to id), ctx.mailboxes)
         return id
     }
 
@@ -4603,7 +5237,7 @@ class MailRepository(
         ctx.rolesToMailboxId["trash"]?.let { return it }
         // THIS account's own folders, not the global mailbox cache — see [archiveMailboxId].
         val byName = trashFolderByName(ctx.mailboxes) ?: return null
-        context = Context(ctx.credentials, ctx.session, ctx.accountId, ctx.auth, ctx.rolesToMailboxId + ("trash" to byName), ctx.mailboxes)
+        contexts[ctx.credentials.id] = Context(ctx.credentials, ctx.session, ctx.accountId, ctx.auth, ctx.rolesToMailboxId + ("trash" to byName), ctx.mailboxes)
         return byName
     }
 
@@ -4619,7 +5253,7 @@ class MailRepository(
                 ?: trashFolderByName(mbs)
                 ?: throw err
         }
-        context = Context(ctx.credentials, ctx.session, ctx.accountId, ctx.auth, ctx.rolesToMailboxId + ("trash" to id), ctx.mailboxes)
+        contexts[ctx.credentials.id] = Context(ctx.credentials, ctx.session, ctx.accountId, ctx.auth, ctx.rolesToMailboxId + ("trash" to id), ctx.mailboxes)
         return id
     }
 
@@ -4664,6 +5298,20 @@ class MailRepository(
             restored.forEach { lastImapMove.remove(it) }
             restoreCounts(credentials.id, targets.filter { it.emailId in restored })
             return targets.map { it.emailId }.toSet() - restored
+        }
+        // #2064 step 3: local first. Each move back is the inverse patch: a forward move still queued cancels with it (nothing
+        // goes out), one already sent gets its inverse queued. Destroys (no destination) keep the network path below.
+        pendingOps?.let { ops ->
+            val local = targets.filter { it.destMailboxId != null && emailDao.mailboxOf(credentials.id, it.emailId) != null }
+            if (local.size == targets.size) {
+                withContext(Dispatchers.IO) {
+                    local.forEach { ops.patchMailboxes(credentials.id, it.emailId, add = setOf(it.sourceMailboxId), remove = setOf(it.destMailboxId!!)) }
+                }
+                local.forEach { recentLocalMoves.mark(credentials.id, it.emailId) }
+                restoreCounts(credentials.id, local)
+                armPendingOps(credentials.id)
+                return emptySet()
+            }
         }
         // JMAP: ids are stable across moves, so one Email/set per source folder, then a re-fetch.
         val ctx = connect(credentials)
@@ -4742,6 +5390,22 @@ class MailRepository(
             emailDao.deleteById(credentials.id, emailId)
             adjustCountsForRemoval(listOfNotNull(row), trash)
             return trash
+        }
+        // #2064 step 3: local first when the stored folder tree names the Trash. The patch is "into Trash, out of the
+        // folder it leaves"; the replay sends it as "in Trash, nowhere else" (design B.8: a delete still applies even if
+        // another client moved the message meanwhile). An account with no stored Trash keeps the network path below.
+        val storedTrash = pendingOps?.let { mailboxDao.idForRole(credentials.id, "trash") }
+        if (pendingOps != null && storedTrash != null) {
+            val source = row?.mailboxId ?: emailDao.mailboxOf(credentials.id, emailId)
+            if (source != storedTrash) {
+                withContext(Dispatchers.IO) {
+                    pendingOps.patchMailboxes(credentials.id, emailId, add = setOf(storedTrash), remove = setOfNotNull(source))
+                }
+                recentLocalMoves.mark(credentials.id, emailId)
+                adjustCountsForRemoval(listOfNotNull(row), storedTrash)
+                armPendingOps(credentials.id)
+                return storedTrash
+            }
         }
         val ctx = connect(credentials)
         val mb = row?.mailboxId ?: emailDao.mailboxOf(credentials.id, emailId)
@@ -4938,12 +5602,22 @@ class MailRepository(
                 complete = imapSearchComplete(known, hits.complete, hits.messages.size, limit),
             )
         }
-        val ctx = connect(credentials)
+        // #2064 step 8 (design B.7.5): no link, no server search: the phone answers from what it holds (subject, sender and
+        // the stored bodies' text; starred from the flag), and says the answer is local (complete = false).
+        val ctx = try {
+            connect(credentials)
+        } catch (e: java.io.IOException) {
+            return MailSearchResult(localSearch(credentials.id, query, limit), complete = false)
+        }
         // Exclude Trash/Junk server-side too, so JMAP matches the IMAP walk. The raw folder list is kept:
         // an empty cache excludes NOTHING, and that answer must not come back wearing a total.
         val cachedFolders = mailboxDao.searchOrder(credentials.id)
         val excluded = excludedSearchFolderIds(cachedFolders)
-        val hits = client.searchEmails(ctx.session, ctx.accountId, query, limit, ctx.auth, excluded)
+        val hits = try {
+            client.searchEmails(ctx.session, ctx.accountId, query, limit, ctx.auth, excluded)
+        } catch (e: java.io.IOException) {
+            return MailSearchResult(localSearch(credentials.id, query, limit), complete = false)
+        }
         // A hit can live in several mailboxes: resolve its folder like [fetchThreadMembers], never the
         // server map's arbitrary first key, which could feed a search-row action a Trash/Junk folder.
         val cachedMailbox = byIdsChunked(hits.emails.map { it.id }) { chunk ->
@@ -5126,7 +5800,7 @@ class MailRepository(
     /** Drop in-memory sync bookkeeping; call after clearing the cache, or sync reads stale state. */
     fun resetSyncState() {
         syncStates.clear()
-        context = null
+        contexts.clear()
     }
 
     /** Drop ONE account's sync cursors; the full-query branch sizes itself on the ACCOUNT. */
@@ -5196,8 +5870,8 @@ class MailRepository(
     suspend fun reconcileLinkedAccountsAfterAdd(id: String) {
         runCatching {
             val credentials = accountStore.credentials(id) ?: return
-            val cached = context
-                ?.takeIf { it.credentials.server == credentials.server && it.credentials.username == credentials.username }
+            val cached = contexts.values
+                .firstOrNull { it.credentials.server == credentials.server && it.credentials.username == credentials.username }
                 ?: return
             // The cached context's own auth, so the #129 probe costs no token work of its own.
             reconcileLinkedAccounts(credentials, cached.session, cached.auth)
@@ -5943,6 +6617,8 @@ class MailRepository(
                 notBeforeMillis = now + holdMs,
                 state = if (held) OutboxState.HELD else OutboxState.QUEUED,
                 pgpMode = outboxPgpModeName(pgpMode),
+                // #2064 step 9: minted once, here; every attempt sends the same Message-ID, so the probe can find it.
+                messageId = newMessageId(credentials.username),
                 draftEmailId = replaceableDraftId,
                 draftUidValidity = draftUidValidity,
                 requestReceipt = requestReceipt,
@@ -6025,6 +6701,8 @@ class MailRepository(
     /** Re-queue for an immediate retry; `notBeforeMillis` is also the anchor the badge counts from. */
     suspend fun retryOutbox(id: Long) {
         val item = outboxDao.byId(id) ?: return
+        // #2064 step 9: an interrupted send is first asked about: already on the server = done, never sent twice.
+        if (item.state == OutboxState.INTERRUPTED && probeInterrupted(item) == SendProbe.FOUND) return
         val now = System.currentTimeMillis()
         outboxDao.update(item.copy(state = OutboxState.QUEUED, attemptCount = 0, lastError = null, notBeforeMillis = now))
         outboxScheduler?.schedule(id, 0)
@@ -6184,12 +6862,13 @@ class MailRepository(
             )
             return
         }
-        val attachments = stored.map { a ->
-            EmailBodyPart(
-                blobId = a.blobId, type = a.type, size = a.size, name = a.name,
-                disposition = a.disposition ?: "attachment", cid = a.cid,
-            )
-        }
+        // #2064 step 9 T25: a file staged on the phone (attached with no link) is uploaded now, right before Email/set; a
+        // failed upload throws and keeps the row and its file for the next attempt.
+        val attachments = OutboxUploads.jmapParts(
+            stored,
+            read = { path -> runCatching { java.io.File(path).readBytes() }.getOrNull() },
+            upload = { bytes, a -> uploadAttachment(credentials, bytes, a.type, a.name, a.disposition ?: "attachment", a.cid) },
+        )
         val ctx = connect(credentials)
         val recipients = to.map { EmailAddress(email = it) }
         require(recipients.isNotEmpty()) { "Add at least one recipient." }
@@ -6275,6 +6954,7 @@ class MailRepository(
                 requestReceipt = item.requestReceipt,
                 autocryptHeader = autocryptHeaderValue(sendingAccount, from.email),
                 envelope = envelope,
+                messageId = item.messageId,
             )
         }
 
@@ -6444,6 +7124,9 @@ class MailRepository(
         )
     }
 
+    /** #2064 step 9 T25: the measured class of the current link (null = never measured), for the composer's staging choice. */
+    fun measuredLinkClass(): LinkClass? = linkMeter.stats(linkKey())?.ewmaBytesPerSec?.let { LinkClass.of(it) }
+
     suspend fun uploadAttachment(
         credentials: AccountCredentials,
         bytes: ByteArray,
@@ -6600,28 +7283,69 @@ class MailRepository(
         NoNetwork.check("connect")
         ColdStart.awaitRows() // #1952 cold start: the cached rows are painted before the first server call
         ColdStart.network("connect")
-        context?.let { if (it.credentials == credentials && !tokenRefresher.isExpiring(credentials)) return it }
+        contexts[credentials.id]?.let { if (it.credentials == credentials && !tokenRefresher.isExpiring(credentials)) return it }
         // A 401 (expired/revoked bearer, or the edge gate refusing it) refreshes the token and the
         // session ONCE; a second refusal surfaces as SignInRequiredException, never a raw HTTP code.
         var auth = jmapAuth(credentials)
+        var mayReuse = true
         return AuthRetry.withRefreshOn401(
             refresh = {
-                context = null
+                contexts.remove(credentials.id)
+                mayReuse = false
+                storedSessionsBlocked = true
                 auth = jmapAuth(accountStore.credentials(credentials.id) ?: credentials, force = true)
             },
         ) {
-            val session = client.fetchSession(Jmap.sessionUrlFor(credentials.server), auth)
-            val accountId = jmapAccountIdFor(credentials, session)
-            reconcileLinkedAccounts(credentials, session, auth)
-            refreshServerIdentities(session, accountId, credentials.id, auth)
-            val mailboxes = client.getMailboxes(session, accountId, auth)
-            val roles = mailboxes.mapNotNull { mb -> mb.role?.let { it to mb.id } }.toMap()
-            Context(credentials, session, accountId, auth, roles, mailboxes).also { context = it }
+            // #2064 step 2: the stored session first (no round trip), the network only when it may not stand in.
+            (if (mayReuse) storedContext(credentials, auth) else null) ?: run {
+                val sessionUrl = Jmap.sessionUrlFor(credentials.server)
+                val session = client.fetchSession(sessionUrl, auth)
+                val accountId = jmapAccountIdFor(credentials, session)
+                reconcileLinkedAccounts(credentials, session, auth)
+                refreshServerIdentities(session, accountId, credentials.id, auth)
+                val mailboxes = client.getMailboxes(session, accountId, auth)
+                val roles = mailboxes.mapNotNull { mb -> mb.role?.let { it to mb.id } }.toMap()
+                storeSession(credentials.id, sessionUrl, accountId, session)
+                Context(credentials, session, accountId, auth, roles, mailboxes)
+            }.also { contexts[credentials.id] = it }
         }
     }
 
-    /** Drop the cached session so the next call reconnects (used after a 401 on a method call). */
-    private fun invalidateSession() { context = null }
+    private val sessionJson = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
+
+    /** #2064 step 2: a context from the stored session and the stored folder tree, or null ([SessionReuse]). */
+    private suspend fun storedContext(credentials: AccountCredentials, auth: JmapAuth): Context? {
+        val dao = jmapSessionDao ?: return null
+        return runCatching {
+            val row = dao.get(credentials.id)
+            val folders = if (row == null) emptyList() else mailboxDao.allForAccount(credentials.id)
+            val verdict = SessionReuse.verdict(
+                row?.sessionUrl, row?.fetchedAt ?: 0L, Jmap.sessionUrlFor(credentials.server),
+                System.currentTimeMillis(), folders.size, storedSessionsBlocked,
+            )
+            runCatching { android.util.Log.i("MailSession", "account session verdict=${verdict.name}") }
+            if (verdict != SessionReuse.Verdict.REUSE || row == null) return@runCatching null
+            val session = sessionJson.decodeFromString(app.sterna.core.jmap.model.JmapSession.serializer(), row.sessionJson)
+            // The stored rows through the one mapper: a folder that lost its role election maps to role = null (unmarkedRole).
+            val mailboxes = folders.map { row -> row.toMailbox() }
+            val roles = mailboxes.mapNotNull { mb -> mb.role?.let { it to mb.id } }.toMap()
+            Context(credentials, session, jmapAccountIdFor(credentials, session), auth, roles, mailboxes)
+        }.rethrowIfCancelled().getOrNull()
+    }
+
+    private suspend fun storeSession(localAccountId: String, sessionUrl: String, jmapAccountId: String, session: app.sterna.core.jmap.model.JmapSession) {
+        val dao = jmapSessionDao ?: return
+        runCatching {
+            dao.upsert(app.sterna.core.data.db.JmapSessionEntity(
+                accountId = localAccountId, sessionUrl = sessionUrl, jmapAccountId = jmapAccountId, apiUrl = session.apiUrl,
+                sessionState = session.state, sessionJson = sessionJson.encodeToString(app.sterna.core.jmap.model.JmapSession.serializer(), session),
+                fetchedAt = System.currentTimeMillis(),
+            ))
+        }.rethrowIfCancelled()
+    }
+
+    /** Drop the cached sessions so the next call reconnects (used after a 401 on a method call); stored ones are no longer reused. */
+    private fun invalidateSession() { contexts.clear(); storedSessionsBlocked = true }
 
     /** Best-effort (#32). [accountId] is the JMAP account, [localAccountId] the record. */
     private suspend fun refreshServerIdentities(
@@ -6745,7 +7469,8 @@ class MailRepository(
             }
             if (page.emails.isNotEmpty()) {
                 checkAccountStillConfigured(credentials.id, accountStore.accounts().map { it.id })
-                emailDao.upsertAll(page.emails.map { it.toEntity(credentials.id, folder.id) })
+                // #2064 walk: filed by the core's rule (windowEntities), see the backlog page.
+                emailDao.upsertAll(windowEntities(credentials.id, folder.id, page.emails))
             }
             val newOldest = emailDao.oldestSortKey(credentials.id, folder.id)
             val count = emailDao.countForMailbox(credentials.id, folder.id)
@@ -6905,11 +7630,33 @@ class MailRepository(
             val part = downloadableParts(email).firstOrNull { (it.blobId ?: it.partId) == job.partKey } ?: return
             val file = offlineAttachmentFile(credentials.id, job.emailId, part) ?: return
             if (file.isFile) return
-            val bytes = downloadAttachment(credentials, part, job.emailId, limit.bytes)
-            file.parentFile?.mkdirs()
-            val tmp = java.io.File(file.path + ".part")
-            tmp.writeBytes(bytes)
-            if (!tmp.renameTo(file)) tmp.delete()
+            val blobId = part.blobId
+            if (credentials.protocol != MailProtocol.IMAP && blobId != null) {
+                // #2064 step 7 (design B.5.6): resumable. The bytes go to `<file>.part`; a dropped link keeps them and the
+                // next run asks the rest with Range (a server that ignores it restarts the file, never corrupts it).
+                val ctx = connect(credentials)
+                withContext(Dispatchers.IO) {
+                    client.downloadBlobToFile(
+                        ctx.session, ctx.accountId, blobId, part.type, part.name, ctx.auth, file,
+                        expectedSize = part.size.takeIf { it > 0 }, maxBytes = limit.bytes,
+                    )
+                }
+            } else {
+                val bytes = downloadAttachment(credentials, part, job.emailId, limit.bytes)
+                file.parentFile?.mkdirs()
+                val tmp = java.io.File(file.path + ".part")
+                tmp.writeBytes(bytes)
+                if (!tmp.renameTo(file)) tmp.delete()
+            }
+            // #2064 step 5: the file enters the content ledger right after its rename.
+            if (file.isFile) contentLedger?.let { ledger ->
+                val sortKey = emailDao.sortKeyOf(credentials.id, job.emailId) ?: System.currentTimeMillis()
+                withContext(Dispatchers.IO) {
+                    runCatching {
+                        ledger.record(credentials.id, job.emailId, ContentLedger.Kind.ATTACHMENT, file.name, file.length(), sortKey, ContentLedger.STORE_FILE, file.path)
+                    }
+                }
+            }
         }
 
         override suspend fun bodyBytes(): Long = emailBodyDao.bytesForAccount(credentials.id)

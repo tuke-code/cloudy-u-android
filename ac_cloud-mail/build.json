@@ -21,10 +21,10 @@
     "_doc_excluded": "Upstream's own release plumbing, not app source: their Forgejo CI and self-hosted runner compose (we ship through cloud-mail-engine.sh), their marketing brochure, and the F-Droid listing copy — which names their product and their store entry, neither of which we publish to."
   },
   "mail_cache": {
-    "_doc": "#1952 The offline-first contract of the mail list, declared. The list of every folder is a query over the on-device store (Room); the network only reconciles in the background and a failure only adds a banner (reason, last sync, Retry) over the cached rows. The values below are the ones the sync engine runs with (core/data: JmapInboxBacklog.kt, FullSync.kt, BodyPrefetch.kt, OfflineCache.kt, MailRepository.kt); MailCacheDeclaration1952Test fails when this block and the engine disagree, so neither can move alone. folders=all: every mailbox of the account. headers.inbox=all: the Inbox converges on every message, backfill_batch older ones per refresh, never restarting (the plan only asks for ids the store lacks). headers.other_folders=all: every other folder converges on every header too, pages_per_run pages of 100 per background run (pages_per_run_metered on a metered link, the Inbox's 400), each run resuming right after the oldest header the store holds, never from zero. bodies: every message of every folder, newest first (default_window_days 0 = all; the Configs setting 'Keep message bodies for' offers window_choices_days), under cap_mb per account (3 GB; the Configs setting 'Body cache limit' offers cap_choices_mb). Past the cap the OLDEST bodies are evicted first; headers are never evicted. Both settings apply live: a smaller window or limit evicts at once, a wider one is filled by the background prefetch, which runs on any connection at prefetch_concurrency calls and resumes after a restart from what the store lacks. list.cold_start: the first rows are painted from the store before the first server call (ColdStart.kt, at most cold_start_paint_wait_ms when the store is empty). list.domain_index: the default domain-grouped list answers its aggregates from a covering index on emails (schema v35, ListQueryPlan1952bTest reads SQLite's plan).",
+    "_doc": "#1952 The offline-first contract of the mail list, declared. The list of every folder is a query over the on-device store (Room); the network only reconciles in the background and a failure only adds a banner (reason, last sync, Retry) over the cached rows. The values below are the ones the sync engine runs with (core/data: JmapInboxBacklog.kt, FullSync.kt, BodyPrefetch.kt, OfflineCache.kt, MailRepository.kt); MailCacheDeclaration1952Test fails when this block and the engine disagree, so neither can move alone. folders=all: every mailbox of the account. headers.inbox=all: the Inbox converges on every message, backfill_batch older ones per refresh, never restarting (the plan only asks for ids the store lacks). headers.other_folders=all: every other folder converges on every header too, pages_per_run pages of 100 per background run (pages_per_run_metered on a metered link, the Inbox's 400), each run resuming right after the oldest header the store holds, never from zero. bodies: every message of every folder, newest first, within default_window_days (#2064: 90 days by default, it was 0 = all under #1952; an install's stored choice is kept; the Configs setting 'Keep message bodies for' offers window_choices_days), under cap_mb per account (3 GB; the Configs setting 'Body cache limit' offers cap_choices_mb). Past the cap the OLDEST bodies are evicted first; headers are never evicted. Both settings apply live: a smaller window or limit evicts at once, a wider one is filled by the background prefetch, which runs on any connection at prefetch_concurrency calls and resumes after a restart from what the store lacks. list.cold_start: the first rows are painted from the store before the first server call (ColdStart.kt, at most cold_start_paint_wait_ms when the store is empty). list.domain_index: the default domain-grouped list answers its aggregates from a covering index on emails (schema v35, ListQueryPlan1952bTest reads SQLite's plan).",
     "folders": "all",
     "headers": {"inbox": "all", "other_folders": "all", "backfill_batch": 400, "other_folders_pages_per_run": 20, "other_folders_pages_per_run_metered": 4, "list_page_size": 50},
-    "bodies": {"default_window_days": 0, "window_choices_days": "0,30,90,180,365", "cap_mb": 3072, "cap_choices_mb": "512,1024,2048,3072,5120,10240", "eviction": "oldest_first", "headers_evicted": false, "prefetch": "any_connection", "prefetch_concurrency": 2, "attachments_cap_mb": 250, "_doc_metered_per_day": "#2039 (audit #2029 B5) the day's metered budget of the background offline fill: on a metered link at most this many message bodies per day, every account and both paths (JMAP full sync, IMAP offline fill) together; past it the fill waits for unmetered Wi-Fi or the next day and queues no continuation. The IMAP fill follows the JMAP device conditions (no network or battery saver: nothing; metered: text only, no attachment, per-run cap as the JMAP metered run). Headers and new-mail fetch are not counted. MeteredDayBudget.BODIES_PER_DAY; MailData2039Test holds both equal.", "metered_per_day": 1000},
+    "bodies": {"default_window_days": 90, "window_choices_days": "0,30,90,180,365", "cap_mb": 3072, "cap_choices_mb": "512,1024,2048,3072,5120,10240", "eviction": "oldest_first", "headers_evicted": false, "prefetch": "any_connection", "prefetch_concurrency": 2, "attachments_cap_mb": 250, "_doc_metered_per_day": "#2039 (audit #2029 B5) the day's metered budget of the background offline fill: on a metered link at most this many message bodies per day, every account and both paths (JMAP full sync, IMAP offline fill) together; past it the fill waits for unmetered Wi-Fi or the next day and queues no continuation. The IMAP fill follows the JMAP device conditions (no network or battery saver: nothing; metered: text only, no attachment, per-run cap as the JMAP metered run). Headers and new-mail fetch are not counted. MeteredDayBudget.BODIES_PER_DAY; MailData2039Test holds both equal.", "metered_per_day": 1000},
     "list": {"first_paint": "store", "initial_network_refresh": false, "tab_return": "same_entry", "cold_start": "rows_before_network", "domain_index": "accountId,mailboxId,fromDomain,sortKey,seen,id", "cold_start_paint_wait_ms": 5000, "warm_return": "holder_above_the_screen", "cold_first_rows": "kept_top_30_per_view", "invalidate_max_delay_ms": 1000}
   },
   "mail_list_defaults": {
@@ -432,8 +432,13 @@
         "url": "https://openrouter.ai/api/v1/chat/completions",
         "catalog_url": "https://openrouter.ai/api/v1/models",
         "needs_token": true,
-        "default_model": "google/gemini-2.5-flash",
-        "pricing_as_of": "2026-12-08",
+        "default_model": "google/gemini-3.5-flash-lite",
+        "pricing_as_of": "2026-12-09",
+        "_doc_retired": "#1477 ids this table shipped that the provider no longer serves, each with the successor a stored pick resolves to, so a phone that stored one keeps a working model the registry chose instead of sending a dead id.",
+        "retired": {
+          "moonshotai/kimi-k2-0905": {"successor": "moonshotai/kimi-k2.6", "why": "OpenRouter stopped listing it (registry monitor, 2026-12-09); Kimi K2.6 is Moonshot's current open-weight K2 (live on OpenRouter 2026-12-09)"},
+          "google/gemini-2.5-flash": {"successor": "google/gemini-3.5-flash-lite", "why": "OpenRouter stopped listing it (registry monitor, 2026-12-09); Gemini 3.5 Flash Lite is Google's current flash tier at the same price (0.30/2.50)"}
+        },
         "models": [
           {
             "id": "meta-llama/llama-3.1-8b-instruct",
@@ -627,13 +632,13 @@
             "note": "Ranked in all twelve categories; the cheapest all-rounder after DeepSeek."
           },
           {
-            "id": "moonshotai/kimi-k2-0905",
-            "name": "Kimi K2 0905",
+            "id": "moonshotai/kimi-k2.6",
+            "name": "Kimi K2.6",
             "open": true,
-            "quant": [],
-            "prompt": 0.6,
-            "completion": 2.5,
-            "note": "Priciest open row; a single fp8 endpoint, aimed at long-context rewriting."
+            "quant": ["bf16", "fp4", "fp8", "int4"],
+            "prompt": 0.95,
+            "completion": 4.0,
+            "note": "Priciest open row, aimed at long-context rewriting; #1477 successor of Kimi K2 0905, which OpenRouter no longer serves."
           },
           {
             "id": "anthropic/claude-haiku-4.5",
@@ -652,12 +657,12 @@
             "note": "Translation-ranked and closed-weight; steady, conservative English grammar fixes."
           },
           {
-            "id": "google/gemini-2.5-flash",
-            "name": "Gemini 2.5 Flash",
+            "id": "google/gemini-3.5-flash-lite",
+            "name": "Gemini 3.5 Flash Lite",
             "trained_for": [],
             "prompt": 0.3,
             "completion": 2.5,
-            "note": "The default: translation-ranked plus eight more categories, and still cheap."
+            "note": "The default, and cheap; #1477 successor of Gemini 2.5 Flash (OpenRouter stopped listing it) at the same price."
           }
         ]
       }
@@ -940,6 +945,10 @@
       "min_contract": 1
     }
   },
+  "fleet_targets": {
+    "_doc": "#2064 apps this app hands work to by Intent (no binding). `fleet` is the Store row id in aa_cloud-superapp/data/constellation-fleet.json; app/build.gradle resolves its package (an unknown id fails the build) into BuildConfig.<KEY>_APP_PACKAGE. The manifest's <queries> names the same package so Android 11+ shows it. tasks: the reader's Add to a Task (com.diegonmarcos.cloud.action.NEW_TASK) and Add to Event (calendar INSERT), which open Cloud Tasks prefilled with a cloudmail://message link back.",
+    "tasks": {"fleet": "tasks"}
+  },
   "_doc_fleet_agents": "This app's agents, in the fleet agent registry's one shape (aa_cloud-superapp/build.json::_doc_fleet_agents). Consolidated into aa_cloud-superapp/data/fleet-agents.json by 1_cicd/src/scripts/cloud-android-fleet-agents.py and shown in Cloud SuperApp ▸ Configs ▸ Apps ▸ Agents ▸ Fleet agents.",
   "fleet_agents": [
     {"id": "agent-door", "name": "Mail agent door", "kind": "agent door", "trigger": "called by Cloud Search agents", "summary": "AgentMailProvider: read-only messages and bodies for the draft agents (#913).", "open": "page:mail/inbox", "status": {"source": "provider_presence", "authority_suffix": "agentmail"}}
@@ -1038,14 +1047,16 @@
     "_doc": "#2030 This app's on-device stores, shown by name in Configs > Cache & Data (libs:ui-nav-bars FleetCacheStores); a folder over 1 MB that no store covers shows as undeclared. Rule: 1_cicd/src/data/cache-stores.json.",
     "jobs": [
       {"id": "mail-core-sync", "metered": "allowed", "why": "The Rust mail core's pass per JMAP account (MailCoreSyncWorker, every 15 min and at app open): headers, changes and the newest bodies; any network, as before, a failed pass retries at most 5 times."},
-      {"id": "offline-fill", "metered": "allowed", "why": "Keep mail offline for (OfflineSyncWorker): the full sync / IMAP offline fill; any network, under its own metered rules: text only and the per-run count on a metered link, at most mail_cache.bodies.metered_per_day bodies a day on metered networks (MeteredDayBudget), nothing on battery saver."},
+      {"id": "offline-fill", "metered": "budget", "metered_budget_mb_per_day": 50, "why": "Keep mail offline for (OfflineSyncWorker): the full sync / IMAP offline fill; any network, on a metered one within 50 MB a day of JMAP bytes counted request by request (#2064, the core's included), and under its own metered rules: text only and the per-run count on a metered link, at most mail_cache.bodies.metered_per_day bodies a day on metered networks (MeteredDayBudget), nothing on battery saver."},
       {"id": "mail-fetch", "metered": "allowed", "why": "The 30 min safety poll for new mail when live push is down (MailFetchWorker): one delta per account, KB."},
       {"id": "push-fetch", "metered": "allowed", "why": "One fetch and notify after a push for an account (PushFetchWorker): KB, at most 3 attempts."},
       {"id": "outbox", "metered": "allowed", "why": "Sends what the user wrote (OutboxWorker): user mail, so any network."},
       {"id": "scheduled-send", "metered": "allowed", "why": "Sends a message the user scheduled, at its time (ScheduledSendWorker): user mail, so any network."},
       {"id": "draft-upload", "metered": "allowed", "why": "Uploads a draft the user saved offline (LocalDraftUploadWorker): KB, any network."},
       {"id": "folder-delete", "metered": "allowed", "why": "Deletes a folder on the server after the user's confirmed delete and its undo window (FolderDeleteWorker)."},
-      {"id": "message-destroy", "metered": "allowed", "why": "Destroys messages on the server after the user's delete / Empty trash and its undo window (MessageDestroyWorker)."}
+      {"id": "message-destroy", "metered": "allowed", "why": "Destroys messages on the server after the user's delete / Empty trash and its undo window (MessageDestroyWorker)."},
+      {"id": "pending-ops", "metered": "allowed", "why": "Replays the user's own actions taken on the phone (PendingOpsWorker, #2064): star, read, labels, move, archive, delete; KB of JSON, the user's intent, so any network, battery saver included. Then brings what the user tapped with no link (a message body, an attachment; fetch_queue, #2064 step 8), the same intent."},
+      {"id": "mail-verify", "metered": "never", "why": "The weekly integrity check of the mail database (MailVerifyWorker, #2064): integrity_check, orphans, folder tree, search indexes and the content ledger, repaired when wrong; charging, idle and unmetered only."}
     ],
     "stores": [
       {

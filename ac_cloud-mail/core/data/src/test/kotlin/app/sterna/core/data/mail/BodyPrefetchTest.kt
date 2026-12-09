@@ -141,8 +141,9 @@ class BodyPrefetchTest {
     @Test fun `the list window defaults to 90 days and the bodies to every message`() {
         assertEquals(SyncWindow.DAYS_90, StoredAccount(id = "a", server = "s", username = "u").syncWindow)
         assertEquals(90, SyncWindow.DAYS_90.maxAgeDays)
-        assertEquals("#1952 fully cached: every body, whatever its age", OfflineWindow.ALL, OfflineWindow.DEFAULT)
-        assertNull(OfflineWindow.DEFAULT.cutoffMillis(1_000L * 86_400_000L))
+        assertEquals("#2064 bodies of the last 90 days by default (#1952 had every body)", OfflineWindow.THREE, OfflineWindow.DEFAULT)
+        assertEquals(1_000L * 86_400_000L - 90L * 86_400_000L, OfflineWindow.DEFAULT.cutoffMillis(1_000L * 86_400_000L))
+        assertNull("All stays selectable", OfflineWindow.ALL.cutoffMillis(1_000L * 86_400_000L))
         assertEquals(90, OfflineWindow.THREE.days)
     }
 
@@ -219,7 +220,7 @@ class BodyPrefetchTest {
             "a raw port stores raw, the Inbox port keeps the pinned path",
             "if (raw) fetchAndStoreRawBodies(credentials, ids) else fetchAndStoreBodies(credentials, ids)" in port,
         )
-        assertTrue("the list prefetch keeps the default (Inbox) port", "bodyPrefetchPort(credentials, mailboxId), prefetchConditions" in bodyOf("prefetchFolderBodies"))
+        assertTrue("the list prefetch keeps the default (Inbox) port", "prefetcherFor(bodyPrefetchPort(credentials, mailboxId), raw = false)" in bodyOf("prefetchFolderBodies")) // #2064 step 4: sized by the link
         val raw = bodyOf("fetchAndStoreRawBodies")
         assertFalse("the raw store never imports a key", "importAutocryptKey" in raw || "originalSendersOf(" in raw || "pgpEngine" in raw)
     }

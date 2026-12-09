@@ -262,7 +262,19 @@ interface EmailDao {
                 .chunked(500).forEach { clearMemberships(account, it) }
         }
         upsertRows(emails)
+        // #2064 step 8: the keyword index follows every row written with a known keyword set, in this transaction.
+        emails.filter { it.keywords != null }.groupBy { it.accountId }.forEach { (account, rows) ->
+            rows.map { it.id }.chunked(500).forEach { clearKeywords(account, it) }
+            val keywords = rows.flatMap { r -> EmailKeywords.decode(r.keywords).map { EmailKeywordEntity(account, r.id, it) } }
+            if (keywords.isNotEmpty()) insertKeywords(keywords)
+        }
     }
+
+    @Query("DELETE FROM email_keywords WHERE accountId = :accountId AND emailId IN (:ids)")
+    suspend fun clearKeywords(accountId: String, ids: List<String>)
+
+    @Upsert
+    suspend fun insertKeywords(rows: List<EmailKeywordEntity>)
 
     @Query("SELECT id, mailboxId FROM emails WHERE accountId = :accountId AND id IN (:ids)")
     suspend fun mailboxesOf(accountId: String, ids: List<String>): List<EmailFiledRow>
@@ -297,6 +309,37 @@ interface EmailDao {
         memberships.keys.chunked(500).forEach { clearMemberships(accountId, it) }
         val rows = memberships.flatMap { (id, boxes) -> boxes.map { EmailMailboxEntity(accountId, id, it) } }
         if (rows.isNotEmpty()) upsertMemberships(rows)
+    }
+
+    /** #2064 step 3: the projection cursor of ([accountId], [mailboxId]) (design B.3 `projection_cursor`). */
+    @Query("SELECT seq FROM projection_cursor WHERE accountId = :accountId AND mailboxId = :mailboxId")
+    suspend fun projectionCursorSeq(accountId: String, mailboxId: String): Long?
+
+    @Query("SELECT lastId FROM projection_cursor WHERE accountId = :accountId AND mailboxId = :mailboxId")
+    suspend fun projectionCursorLastId(accountId: String, mailboxId: String): String?
+
+    @Query("INSERT OR REPLACE INTO projection_cursor (accountId, mailboxId, seq, lastId) VALUES (:accountId, :mailboxId, :seq, :lastId)")
+    suspend fun saveProjectionCursor(accountId: String, mailboxId: String, seq: Long, lastId: String)
+
+    @Query("DELETE FROM projection_cursor WHERE accountId = :accountId")
+    suspend fun dropProjectionCursors(accountId: String)
+
+    /**
+     * #2064 step 3: [applyProjection] AND the cursor the page ends at, in ONE transaction, so the cursor can never be
+     * ahead of the rows (a crash between the two used to be survivable only because the feed is idempotent).
+     */
+    @Transaction
+    suspend fun applyProjectionAt(
+        accountId: String,
+        mailboxId: String,
+        deleteIds: List<String>,
+        upserts: List<EmailEntity>,
+        memberships: Map<String, Set<String>>,
+        seq: Long,
+        lastId: String,
+    ) {
+        applyProjection(accountId, deleteIds, upserts, memberships)
+        saveProjectionCursor(accountId, mailboxId, seq, lastId)
     }
 
     /** The core's projection of one feed page as ONE transaction: [applyDelta] plus the memberships of the rows it wrote. */
@@ -348,6 +391,10 @@ interface EmailDao {
         if (ids.isEmpty()) return
         deleteRowsByIds(accountId, ids)
     }
+
+    /** #2064 step 8: the account's starred messages, newest first (the offline Starred view). */
+    @Query("SELECT * FROM emails WHERE accountId = :accountId AND flagged = 1 ORDER BY sortKey DESC LIMIT :limit")
+    suspend fun flaggedRows(accountId: String, limit: Int): List<EmailEntity>
 
     @Query("UPDATE emails SET seen = :seen WHERE accountId = :accountId AND id = :id")
     suspend fun setSeen(accountId: String, id: String, seen: Boolean)

@@ -93,9 +93,14 @@ fn initial_sync_mirrors_every_mailbox_whole_newest_first() {
     assert!(r.complete);
     assert_mirrors(&st, &f);
     let inbox = r.walks.iter().find(|w| w.mailbox == "inbox").expect("the inbox was walked");
-    assert_eq!(inbox.local_before, 0);
     assert_eq!(inbox.local_after, inbox.server_total);
-    assert_eq!(inbox.gap_ranges, vec![(0, inbox.server_total as usize - 1)]);
+    // #2064 step 6: the newest headers of every folder came first (breadth-first head fill, one round trip per mailbox): the
+    // Inbox's newest 50, plus the label's newest (also Inbox members). The walk fetched exactly what was still missing.
+    assert_eq!(r.heads, 4);
+    assert!(inbox.local_before >= 50, "{}", inbox.local_before);
+    assert_eq!(inbox.missing as i64, inbox.server_total - inbox.local_before);
+    assert_eq!(inbox.gap_ranges.first().map(|g| g.0), Some(50));
+    assert_eq!(inbox.gap_ranges.last().map(|g| g.1), Some(inbox.server_total as usize - 1));
     // The label's members came with the Inbox walk (mailboxIds carries both): nothing fetched twice.
     let lbl = r.walks.iter().find(|w| w.mailbox == "lbl").unwrap();
     assert_eq!(lbl.missing, 0);
@@ -650,4 +655,305 @@ fn a_message_in_the_inbox_and_a_label_is_filed_once_and_a_move_refiles_it() {
     assert!(gone["removed"].as_array().unwrap().contains(&json!("e00001")));
     assert!(gone["moved"].as_array().unwrap().iter().all(|m| m["id"] != "e00001"));
     assert!(gone["primary"].get("e00001").is_none());
+}
+
+// ── #2064 step 5: the core's migration ladder (T22) and its content for the app's ledger (T19) ──────────────────────────
+
+fn tmp_db(name: &str) -> String {
+    let dir = std::env::temp_dir().join(format!("mail-core-2064-{}-{}", name, std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir.join("mail.db").to_string_lossy().into_owned()
+}
+
+/// T22: a v1 file (the schema before the ladder, `user_version` 1, a sync_state row) opens as v2 with the new columns
+/// and its data. Planted defect that turns it red: the version written before the step.
+#[test]
+fn a_v1_store_opens_as_v2_with_its_data_and_the_new_columns() {
+    let path = tmp_db("v1");
+    {
+        let c = rusqlite::Connection::open(&path).unwrap();
+        c.execute_batch(
+            "CREATE TABLE sync_state(account TEXT NOT NULL, mailbox_id TEXT NOT NULL, query_state TEXT, server_total INTEGER, \
+             local_count INTEGER, complete INTEGER NOT NULL DEFAULT 0, gaps_found INTEGER NOT NULL DEFAULT 0, \
+             refresh_pending INTEGER NOT NULL DEFAULT 0, last_walk_ms INTEGER, last_sync_ms INTEGER, PRIMARY KEY(account, mailbox_id)); \
+             INSERT INTO sync_state(account, mailbox_id, query_state, complete) VALUES ('a', 'inbox', 'q7', 1); \
+             PRAGMA user_version=1;",
+        )
+        .unwrap();
+    }
+    let st = Store::open(&path).unwrap();
+    let v: i64 = st.conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+    assert_eq!(v, store::SCHEMA_VERSION);
+    assert_eq!(v, 2);
+    let (q, walk): (String, Option<i64>) = st
+        .conn
+        .query_row("SELECT query_state, walk_position FROM sync_state WHERE account = 'a'", [], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap();
+    assert_eq!(q, "q7");
+    assert_eq!(walk, None);
+    st.conn.execute("UPDATE sync_state SET walk_query_state = 'q7', verified_ms = 5 WHERE account = 'a'", []).unwrap();
+    drop(st);
+    // Opening again is a no-op (no duplicate column), the data stays.
+    let st = Store::open(&path).unwrap();
+    let vq: String = st.conn.query_row("SELECT walk_query_state FROM sync_state", [], |r| r.get(0)).unwrap();
+    assert_eq!(vq, "q7");
+}
+
+#[test]
+fn a_failed_step_leaves_the_version_where_it_was() {
+    let c = rusqlite::Connection::open_in_memory().unwrap();
+    c.execute_batch("CREATE TABLE t(a INTEGER); PRAGMA user_version=1;").unwrap();
+    let steps: &[(i64, &[&str])] = &[(2, &["ALTER TABLE t ADD COLUMN b INTEGER", "ALTER TABLE missing ADD COLUMN x INTEGER"])];
+    assert!(store::migrate(&c, 1, steps).is_err());
+    let v: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+    assert_eq!(v, 1, "the version moved past a step that did not commit");
+    let cols: i64 = c.query_row("SELECT COUNT(*) FROM pragma_table_info('t') WHERE name = 'b'", [], |r| r.get(0)).unwrap();
+    assert_eq!(cols, 0, "half a step committed");
+}
+
+/// T19: the core's content is reported per message in real bytes, and an eviction removes it and shrinks the file.
+#[test]
+fn content_rows_count_real_bytes_and_eviction_shrinks_the_store() {
+    let path = tmp_db("content");
+    let st = Store::open(&path).unwrap();
+    let auto: i64 = st.conn.query_row("PRAGMA auto_vacuum", [], |r| r.get(0)).unwrap();
+    assert_eq!(auto, 2, "a new store takes incremental auto-vacuum");
+    for i in 0..6 {
+        let id = format!("m{i}");
+        st.conn
+            .execute(
+                "INSERT INTO messages(account, id, received_ms, json, seq) VALUES ('a', ?1, ?2, '{}', ?2)",
+                params![id, 1_000 + i as i64],
+            )
+            .unwrap();
+        st.conn
+            .execute(
+                "INSERT INTO raw_messages(account, email_id, raw, size, fetched_at) VALUES ('a', ?1, ?2, ?3, 1)",
+                params![id, vec![7u8; 400_000], 400_000],
+            )
+            .unwrap();
+        st.conn
+            .execute("INSERT INTO bodies(account, email_id, text_body, fetched) VALUES ('a', ?1, ?2, 1)", params![id, "é".repeat(1000)])
+            .unwrap();
+    }
+    let rows = store::content_rows(&st.conn, "a").unwrap();
+    let rows = rows["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 6);
+    let m0 = rows.iter().find(|r| r["id"] == "m0").unwrap();
+    assert_eq!(m0["raw"], 400_000);
+    assert_eq!(m0["body"], 2000, "UTF-8 bytes, not characters");
+    assert_eq!(m0["receivedMs"], 1000);
+    st.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+    let before: i64 = st.conn.query_row("PRAGMA page_count", [], |r| r.get(0)).unwrap();
+    let items: Vec<(String, Vec<String>)> = (0..5).map(|i| (format!("m{i}"), vec!["CORE_RAW".to_string(), "CORE_BODY".to_string()])).collect();
+    let out = store::evict_content(&st.conn, "a", &items).unwrap();
+    assert_eq!(out["deleted"], 10);
+    let after: i64 = st.conn.query_row("PRAGMA page_count", [], |r| r.get(0)).unwrap();
+    assert!(after < before / 2, "the freed pages went back: {before} -> {after}");
+    let left = store::content_rows(&st.conn, "a").unwrap();
+    assert_eq!(left["rows"].as_array().unwrap().len(), 1);
+    let headers: i64 = st.conn.query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0)).unwrap();
+    assert_eq!(headers, 6, "headers are never evicted");
+}
+
+// ── #2064 step 6: one-round-trip delta, breadth-first first fill, resumable walks, the queryChanges verifier ───────────────
+// Each test names the planted defect (test/mutations-2064.json) that must turn it red.
+
+fn posts(f: &FakeJmap) -> usize {
+    f.inner.borrow().posts
+}
+
+fn calls_since(f: &FakeJmap, from: usize) -> Vec<(String, Value)> {
+    f.inner.borrow().calls[from..].to_vec()
+}
+
+/// T10 (design B.5.2). Mutation `delta-updated-whole`: the updated ids are re-read with every list property.
+#[test]
+fn t2064_delta_is_one_round_trip_and_updated_asks_two_properties() {
+    let f = seeded(300);
+    let st = Store::open(":memory:").unwrap();
+    sync(&st, &f, &cfg()).unwrap();
+    f.with(|s| {
+        for i in 0..5 {
+            s.add_email(&format!("d{i}"), &["inbox"], BASE + 2_000_000_000 + i * 1000, "Delta", "x@new.org", "td", false);
+        }
+        s.set_keyword("e00001", "$flagged", true);
+        s.move_email("e00002", "inbox", "archive");
+    });
+    let before_posts = posts(&f);
+    let before_calls = f.inner.borrow().calls.len();
+    let mut c = cfg();
+    c.mode = "delta".into();
+    let r = sync(&st, &f, &c).unwrap();
+    assert_eq!(posts(&f) - before_posts, 1, "a delta is exactly one HTTP request");
+    assert_eq!(r.requests, 1);
+    let calls = calls_since(&f, before_calls);
+    let names: Vec<&str> = calls.iter().map(|(m, _)| m.as_str()).collect();
+    assert_eq!(names, ["Mailbox/changes", "Mailbox/get", "Mailbox/get", "Email/changes", "Email/get", "Email/get"]);
+    let updated_props = calls[5].1["properties"].as_array().unwrap().iter().map(|p| p.as_str().unwrap().to_string()).collect::<BTreeSet<_>>();
+    assert_eq!(updated_props, ["id", "keywords", "mailboxIds"].iter().map(|s| s.to_string()).collect::<BTreeSet<_>>());
+    assert_eq!(calls[5].1["ids"], json!(["e00001", "e00002"]), "the updated ids came by reference");
+    assert_eq!(calls[4].1["ids"].as_array().unwrap().len(), 5, "the created ids came by reference");
+    // The patch merged the two properties: every other stored field is kept.
+    let (subject, flagged): (String, bool) = st
+        .conn
+        .query_row("SELECT subject, flagged FROM messages WHERE account = ?1 AND id = 'e00001'", [ACC], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap();
+    assert_eq!((subject.as_str(), flagged), ("Subject 1", true));
+    let json: String = st.conn.query_row("SELECT json FROM messages WHERE account = ?1 AND id = 'e00001'", [ACC], |r| r.get(0)).unwrap();
+    assert!(json.contains("\"preview\""), "the stored object keeps its other properties: {json}");
+    assert_mirrors(&st, &f);
+}
+
+/// Corrupts the first created message of the next Email/get-by-reference answer (no id), once: the delta's write fails.
+struct BreakOnce<'a> {
+    inner: &'a FakeJmap,
+    armed: Cell<bool>,
+}
+
+impl Transport for BreakOnce<'_> {
+    fn post(&self, body: &str) -> Result<String, String> {
+        let out = self.inner.post(body)?;
+        if !self.armed.get() || !body.contains("Email/changes") {
+            return Ok(out);
+        }
+        self.armed.set(false);
+        let mut v: Value = serde_json::from_str(&out).unwrap();
+        for r in v["methodResponses"].as_array_mut().unwrap() {
+            if r[0] == "Email/get" {
+                if let Some(first) = r[1]["list"].as_array_mut().and_then(|l| l.first_mut()) {
+                    first.as_object_mut().unwrap().remove("id");
+                    break;
+                }
+            }
+        }
+        Ok(v.to_string())
+    }
+}
+
+/// T10 (design B.5.2). Mutation `delta-token-first`: the Email state is committed before the rows, so a failed write
+/// loses the change for good.
+#[test]
+fn t2064_delta_writes_the_state_token_with_the_rows_so_a_failed_write_replays() {
+    let f = seeded(200);
+    let st = Store::open(":memory:").unwrap();
+    sync(&st, &f, &cfg()).unwrap();
+    let before = store::ensure_account(&st.conn, ACC, "u1").unwrap().email_state;
+    f.with(|s| s.add_email("late", &["inbox"], BASE + 3_000_000_000, "Late", "x@new.org", "tl", false));
+    let broken = BreakOnce { inner: &f, armed: Cell::new(true) };
+    let mut c = cfg();
+    c.mode = "delta".into();
+    assert!(sync(&st, &broken, &c).is_err(), "the write of the broken answer fails");
+    assert_eq!(store::ensure_account(&st.conn, ACC, "u1").unwrap().email_state, before, "the token did not move");
+    sync(&st, &f, &c).unwrap();
+    assert!(store::has_message(&st.conn, ACC, "late").unwrap(), "the replayed delta brought the change");
+    assert_mirrors(&st, &f);
+}
+
+/// T12 (design B.5.4). Mutations `fill-depth-first` (no head fill) and `fill-bodies-after-headers` (no Inbox bodies in the
+/// head fill): after six round trips on a fresh account the folder tree, the newest Inbox headers AND their bodies and the
+/// newest headers of every other folder are on the phone, while the Inbox walk is still far from its end.
+#[test]
+fn t2064_first_fill_is_breadth_first_inbox_bodies_before_the_header_walk() {
+    let f = seeded(3000);
+    let st = Store::open(":memory:").unwrap();
+    // 1 delta (tree + baseline), 1 Inbox head, 1 Inbox bodies, 3 heads (archive, trash, label): then the link drops.
+    let flaky = Flaky { inner: &f, left: Cell::new(6) };
+    let _ = sync(&st, &flaky, &cfg());
+    assert_eq!(store::mailbox_ids(&st.conn, ACC).unwrap().len(), 4, "the folder tree is first");
+    let inbox = f.inner.borrow().query_ids("inbox");
+    let held = store::local_count(&st.conn, ACC, "inbox").unwrap();
+    assert!((50..=100).contains(&held), "the newest Inbox headers (and the label's newest, also Inbox members) only: {held}");
+    for id in inbox.iter().take(25) {
+        assert_eq!(query::body(&st.conn, ACC, id).unwrap()["fetched"], true, "Inbox body {id} stored before the header walk");
+    }
+    for mb in ["archive", "trash", "lbl"] {
+        assert!(store::local_count(&st.conn, ACC, mb).unwrap() > 0, "{mb} opens non-empty");
+    }
+    assert!(store::local_count(&st.conn, ACC, "inbox").unwrap() < inbox.len() as i64 / 2, "the Inbox walk has not ended");
+    let r = sync(&st, &f, &cfg()).unwrap();
+    assert!(r.complete);
+    assert_mirrors(&st, &f);
+}
+
+/// T16 (design B.5.6). Mutation `walk-resume-ignores-query-state`: a stopped walk resumes at its stored position even when
+/// the server's list changed (it must start again from 0). Mutation `walk-never-resumes`: it always starts from 0.
+#[test]
+fn t2064_walk_resumes_at_its_position_while_the_query_state_holds() {
+    for changed in [false, true] {
+        let f = seeded(1000);
+        let st = Store::open(":memory:").unwrap();
+        let mut c = cfg();
+        c.head_newest = 0;
+        c.walk_pages = Some(2);
+        let r = sync(&st, &f, &c).unwrap();
+        assert!(!r.complete);
+        assert_eq!(store::walk_position(&st.conn, ACC, "inbox").unwrap().map(|p| p.0), Some(200));
+        if changed {
+            f.with(|s| s.add_email("moved-the-list", &["archive"], BASE - 1, "Old", "x@new.org", "tm", true));
+        }
+        c.walk_pages = None;
+        let r = sync(&st, &f, &c).unwrap();
+        let w = r.walks.iter().find(|w| w.mailbox == "inbox").expect("the inbox walk ended");
+        assert_eq!(w.resumed_from, if changed { 0 } else { 200 }, "changed={changed}");
+        assert_eq!(store::walk_position(&st.conn, ACC, "inbox").unwrap(), None, "an ended walk clears its position");
+        assert_mirrors(&st, &f);
+    }
+}
+
+/// T11 (design B.5.3). Mutation `verify-always-walks`: the verifier is skipped and every mailbox is re-walked.
+#[test]
+fn t2064_verifier_costs_one_small_request_per_mailbox_when_nothing_changed() {
+    let f = seeded(500);
+    let st = Store::open(":memory:").unwrap();
+    sync(&st, &f, &cfg()).unwrap();
+    let mut c = cfg();
+    c.verify_after_ms = 0;
+    let before = f.inner.borrow().calls.len();
+    let p0 = posts(&f);
+    let r = sync(&st, &f, &c).unwrap();
+    assert!(r.walks.is_empty(), "nothing changed, nothing walked: {:?}", r.walks);
+    assert_eq!(r.verified, 4);
+    assert_eq!(posts(&f) - p0, 1 + 4, "one delta, one queryChanges per mailbox");
+    assert!(!calls_since(&f, before).iter().any(|(m, _)| m == "Email/query"), "no id was re-walked");
+    assert_mirrors(&st, &f);
+}
+
+/// T11. A silent swap keeps both counts equal; the verifier finds it by queryChanges and reconciles it without a walk.
+#[test]
+fn t2064_verifier_reconciles_what_queryChanges_names() {
+    let f = seeded(300);
+    let st = Store::open(":memory:").unwrap();
+    sync(&st, &f, &cfg()).unwrap();
+    f.with(|s| {
+        s.silent = true;
+        s.move_email("e00001", "inbox", "archive");
+        s.move_email("e00006", "archive", "inbox");
+    });
+    let mut c = cfg();
+    c.verify_after_ms = 0;
+    let r = sync(&st, &f, &c).unwrap();
+    assert!(r.walks.is_empty(), "{:?}", r.walks);
+    assert!(r.verified >= 2, "{}", r.verified);
+    assert_mirrors(&st, &f);
+}
+
+/// T11. A server without query history (`cannotCalculateChanges`): the verifier falls back to a walk of that mailbox.
+#[test]
+fn t2064_verifier_walks_when_the_server_cannot_calculate_changes() {
+    let f = seeded(300);
+    let st = Store::open(":memory:").unwrap();
+    sync(&st, &f, &cfg()).unwrap();
+    f.with(|s| s.no_query_changes = true);
+    let mut c = cfg();
+    c.verify_after_ms = 0;
+    let r = sync(&st, &f, &c).unwrap();
+    assert_eq!(r.verified, 0);
+    assert_eq!(r.walks.iter().filter(|w| w.reason == "verify").count(), 4, "{:?}", r.walks);
+    assert_mirrors(&st, &f);
+    // A trickle link runs no verifier at all.
+    c.verify = false;
+    let r = sync(&st, &f, &c).unwrap();
+    assert!(r.walks.is_empty() && r.verified == 0);
 }

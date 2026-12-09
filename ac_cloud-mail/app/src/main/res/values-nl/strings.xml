@@ -880,6 +880,24 @@
     <string name="outbox_state_kept_as_draft">Als concept op dit apparaat opgeslagen, niet verzonden</string>
     <string name="outbox_state_interrupted">Onderbroken, mogelijk al verzonden</string>
     <string name="outbox_retry">Opnieuw</string>
+    <!-- #2064 step 3 -->
+    <plurals name="outbox_actions_waiting">
+        <item quantity="one">%d actie wacht op een verbinding</item>
+        <item quantity="other">%d acties wachten op een verbinding</item>
+    </plurals>
+    <string name="outbox_action_refused">De server heeft het geweigerd: %1$s</string>
+    <string name="outbox_action_discard">Verwerpen</string>
+    <!-- #2064 step 8: the reader's "not downloaded yet" state, a body cut on a weak link, an attachment queued for later -->
+    <string name="reader_body_not_downloaded">Nog niet gedownload. Wordt gedownload zodra er verbinding is.</string>
+    <string name="reader_load_full_message">Volledig bericht laden</string>
+    <string name="reader_body_cut">Dit bericht is ingekort om data te besparen.</string>
+    <string name="reader_full_message_failed">Het volledige bericht kon niet worden geladen. Controleer de verbinding.</string>
+    <string name="reader_attachment_queued">%1$s staat in de wachtrij: wordt gedownload zodra er verbinding is.</string>
+    <string name="outbox_action_read">Markeren als gelezen of ongelezen</string>
+    <string name="outbox_action_star">Ster toevoegen of verwijderen</string>
+    <string name="outbox_action_keyword">Een tag wijzigen</string>
+    <string name="outbox_action_move">Verplaatsen, labelen, archiveren of verwijderen</string>
+    <string name="outbox_action_other">Mapwijziging</string>
     <string name="outbox_edit">Bewerken</string>
     <string name="outbox_delete">Verwijderen</string>
     <string name="outbox_delete_title">Dit bericht verwijderen?</string>
@@ -1581,4 +1599,10 @@
     <string name="settings_tree_configs">Configuratie</string>
     <string name="banner_last_sync">Laatste synchronisatie: %1$s</string>
     <string name="banner_never_synced">Nooit gesynchroniseerd</string>
+    <string name="reader_add_to_task">Toevoegen aan een taak</string>
+    <string name="reader_add_to_event">Toevoegen aan afspraak</string>
+    <string name="reader_tasks_not_installed">Cloud Tasks is niet geïnstalleerd</string>
+    <string name="reader_no_calendar_app">Geen agenda-app kan deze afspraak toevoegen</string>
+    <string name="reader_no_subject">(geen onderwerp)</string>
+    <string name="cloudmail_link_unknown">Deze maillink kon niet worden geopend</string>
 </resources>

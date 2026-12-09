@@ -194,6 +194,24 @@
     <string name="outbox_state_kept_as_draft">Saved as a draft on this device, not sent</string>
     <string name="outbox_state_interrupted">Interrupted, it may already have been sent</string>
     <string name="outbox_retry">Retry</string>
+    <!-- #2064 step 3: user actions queued on the phone (pending_ops) -->
+    <plurals name="outbox_actions_waiting">
+        <item quantity="one">%d action waits for a connection</item>
+        <item quantity="other">%d actions wait for a connection</item>
+    </plurals>
+    <string name="outbox_action_refused">The server refused it: %1$s</string>
+    <string name="outbox_action_discard">Discard</string>
+    <!-- #2064 step 8: the reader's "not downloaded yet" state, a body cut on a weak link, an attachment queued for later -->
+    <string name="reader_body_not_downloaded">Not downloaded yet. It downloads when a connection allows.</string>
+    <string name="reader_load_full_message">Load full message</string>
+    <string name="reader_body_cut">This message was shortened to save data.</string>
+    <string name="reader_full_message_failed">Couldn\'t load the full message. Check the connection.</string>
+    <string name="reader_attachment_queued">%1$s is queued: it downloads when a connection allows.</string>
+    <string name="outbox_action_read">Mark read or unread</string>
+    <string name="outbox_action_star">Star or unstar</string>
+    <string name="outbox_action_keyword">Change a tag</string>
+    <string name="outbox_action_move">Move, label, archive or delete</string>
+    <string name="outbox_action_other">Folder change</string>
     <string name="outbox_edit">Edit</string>
     <string name="outbox_delete">Delete</string>
     <string name="outbox_delete_title">Delete this message?</string>
@@ -1687,4 +1705,10 @@
     <string name="settings_tree_configs">Configs</string>
     <string name="banner_last_sync">Last sync %1$s</string>
     <string name="banner_never_synced">Never synced</string>
+    <string name="reader_add_to_task">Add to a Task</string>
+    <string name="reader_add_to_event">Add to Event</string>
+    <string name="reader_tasks_not_installed">Cloud Tasks is not installed</string>
+    <string name="reader_no_calendar_app">No calendar app can add this event</string>
+    <string name="reader_no_subject">(no subject)</string>
+    <string name="cloudmail_link_unknown">This mail link could not be opened</string>
 </resources>

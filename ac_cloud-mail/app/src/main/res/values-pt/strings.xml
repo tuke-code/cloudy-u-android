@@ -882,6 +882,25 @@
     <string name="outbox_state_kept_as_draft">Guardado como rascunho neste dispositivo, por enviar</string>
     <string name="outbox_state_interrupted">Interrompido, pode já ter sido enviado</string>
     <string name="outbox_retry">Tentar de novo</string>
+    <!-- #2064 step 3 -->
+    <plurals name="outbox_actions_waiting">
+        <item quantity="one">%d ação aguarda uma ligação</item>
+        <item quantity="many">%d de ações aguardam uma ligação</item>
+        <item quantity="other">%d ações aguardam uma ligação</item>
+    </plurals>
+    <string name="outbox_action_refused">O servidor recusou-a: %1$s</string>
+    <string name="outbox_action_discard">Descartar</string>
+    <!-- #2064 step 8: the reader's "not downloaded yet" state, a body cut on a weak link, an attachment queued for later -->
+    <string name="reader_body_not_downloaded">Ainda não transferido. Será transferido quando houver ligação.</string>
+    <string name="reader_load_full_message">Carregar mensagem completa</string>
+    <string name="reader_body_cut">Esta mensagem foi encurtada para poupar dados.</string>
+    <string name="reader_full_message_failed">Não foi possível carregar a mensagem completa. Verifique a ligação.</string>
+    <string name="reader_attachment_queued">%1$s está na fila: será transferido quando houver ligação.</string>
+    <string name="outbox_action_read">Marcar como lida ou não lida</string>
+    <string name="outbox_action_star">Marcar ou desmarcar com estrela</string>
+    <string name="outbox_action_keyword">Alterar uma etiqueta</string>
+    <string name="outbox_action_move">Mover, etiquetar, arquivar ou eliminar</string>
+    <string name="outbox_action_other">Alteração de pasta</string>
     <string name="outbox_edit">Editar</string>
     <string name="outbox_delete">Eliminar</string>
     <string name="outbox_delete_title">Eliminar esta mensagem?</string>
@@ -1588,4 +1607,10 @@
     <string name="settings_tree_configs">Configurações</string>
     <string name="banner_last_sync">Última sincronização: %1$s</string>
     <string name="banner_never_synced">Nunca sincronizado</string>
+    <string name="reader_add_to_task">Adicionar a uma tarefa</string>
+    <string name="reader_add_to_event">Adicionar a um evento</string>
+    <string name="reader_tasks_not_installed">O Cloud Tasks não está instalado</string>
+    <string name="reader_no_calendar_app">Nenhuma app de calendário pode adicionar este evento</string>
+    <string name="reader_no_subject">(sem assunto)</string>
+    <string name="cloudmail_link_unknown">Não foi possível abrir este link de email</string>
 </resources>

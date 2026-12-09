@@ -5,6 +5,8 @@
  *   count     -> JSON {url, total, broken, pending, placeholders, videoAsImg, scrollHeight}
  *                broken = [...document.images].filter(i=>i.complete&&i.naturalWidth===0).length   (the done-criterion)
  *                pending = images not yet loaded (!complete with a source)
+ *                pendingVisible = pending images that are RENDERED (checkVisibility: no display:none / hidden ancestor): after a full
+ *                scroll every one of them was in view, so a pending one is a blank the user sees (#1980, 2026-12-09); sample = 5 of them
  *   fullscroll-> scrolls the whole page (window and nested scrollers) in 400 px steps so every lazy image loads, then prints count
  *   scrollto  -> scrollTo(fraction of the scroll height), prints the scroll offset
  * Exit 2 when no target matches. Node 22 global WebSocket and fetch, no dependencies. */
@@ -12,12 +14,17 @@ const [port, match, cmd, arg] = process.argv.slice(2);
 const COUNT = `(() => { const im = [...document.images]; return JSON.stringify({ url: location.href, total: im.length,
   broken: im.filter(i => i.complete && i.naturalWidth === 0).length,
   pending: im.filter(i => !i.complete && (i.currentSrc || i.getAttribute('src'))).length,
+  pendingVisible: im.filter(i => !i.complete && (i.currentSrc || i.getAttribute('src')) && (i.checkVisibility ? i.checkVisibility({ visibilityProperty: true }) : i.offsetParent !== null)).length,
+  pendingVisibleSample: im.filter(i => !i.complete && (i.currentSrc || i.getAttribute('src')) && (i.checkVisibility ? i.checkVisibility({ visibilityProperty: true }) : i.offsetParent !== null)).slice(0, 5).map(i => (i.currentSrc || i.getAttribute('src')).slice(-80) + ' loading=' + i.loading + ' box=' + Math.round(i.getBoundingClientRect().width) + 'x' + Math.round(i.getBoundingClientRect().height)),
   placeholders: im.filter(i => i.getAttribute('data-fb') === 'done').length,
   videoAsImg: im.filter(i => /\\.(mp4|webm|mov)(\\?|$)/i.test(i.currentSrc || i.src)).length,
   scrollHeight: Math.max(document.body.scrollHeight, document.documentElement.scrollHeight) }); })()`;
 const SCROLL = `(async () => { const sc = () => [...document.querySelectorAll('*')].filter(e => e.scrollHeight > e.clientHeight + 50 && /(auto|scroll)/.test(getComputedStyle(e).overflowY));
   const h = () => Math.max(document.body.scrollHeight, ...sc().map(e => e.scrollHeight));
   for (let y = 0; y < Math.min(h(), 120000); y += 400) { window.scrollTo(0, y); sc().forEach(e => { e.scrollTop = y; }); await new Promise(r => setTimeout(r, 120)); }
+  /* #1980 (2026-12-09) horizontal rows (story strips, carousels) too: a lazy image off to the side loads only when its row is swiped */
+  const hx = () => [...document.querySelectorAll('*')].filter(e => e.scrollWidth > e.clientWidth + 50 && /(auto|scroll)/.test(getComputedStyle(e).overflowX));
+  for (const e of hx()) { e.scrollIntoView({ block: 'center' }); for (let x = 0; x < Math.min(e.scrollWidth, 60000); x += 300) { e.scrollLeft = x; await new Promise(r => setTimeout(r, 80)); } }
   await new Promise(r => setTimeout(r, 4000)); return 'scrolled'; })()`;
 (async () => {
   const targets = await (await fetch(`http://127.0.0.1:${port}/json`)).json();

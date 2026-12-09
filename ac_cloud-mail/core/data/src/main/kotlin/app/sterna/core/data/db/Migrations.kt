@@ -509,3 +509,51 @@ val MIGRATION_34_35 = object : Migration(34, 35) {
         try { android.util.Log.i("MailMigration", "v35 covering index build end ms=${(System.nanoTime() - started) / 1_000_000}") } catch (_: RuntimeException) {}
     }
 }
+
+/** #2064 step 2, additive 35→36: the persisted JMAP session per account ([JmapSessionEntity]). */
+val MIGRATION_35_36 = object : Migration(35, 36) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL(JMAP_SESSION_CREATE_SQL)
+    }
+}
+
+/** #2064 step 3, additive 36→37: the durable pending-operations log and the in-database projection cursor
+ *  ([PendingOpEntity], [ProjectionCursorEntity]). No existing row is touched. */
+val MIGRATION_36_37 = object : Migration(36, 37) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        PENDING_OPS_CREATE_SQL.forEach { db.execSQL(it) }
+    }
+}
+
+/** #2064 step 4, additive 37→38: the link meter's measurements ([LinkStatsEntity]). */
+val MIGRATION_37_38 = object : Migration(37, 38) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL(LINK_STATS_CREATE_SQL)
+    }
+}
+
+/** #2064 step 5, additive 38→39: one ledger of content bytes across every store, the usage totals and the eviction log
+ *  ([ContentLedgerEntity], [AccountUsageEntity], [EvictionLogEntity]). Filled afterwards by the eviction runs (no scan here). */
+val MIGRATION_38_39 = object : Migration(38, 39) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        CONTENT_LEDGER_CREATE_SQL.forEach { db.execSQL(it) }
+    }
+}
+
+/** #2064 step 8, additive 40→41: local reads (design B.3): `emails.keywords` and the conversation index, `email_keywords`,
+ *  `threads` (backfilled from the rows here, then kept by triggers), `fetch_queue`. No existing row is changed. */
+val MIGRATION_40_41 = object : Migration(40, 41) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        EMAILS_V41_SQL.forEach { db.execSQL(it) }
+        LOCAL_READS_CREATE_SQL.forEach { db.execSQL(it) }
+        LOCAL_READS_TRIGGERS_SQL.forEach { db.execSQL(it) }
+        THREADS_REBUILD_SQL.forEach { db.execSQL(it) }
+    }
+}
+
+/** #2064 step 9, additive 39→40: the outbox row's own Message-ID ([OutboxEntity.messageId]). */
+val MIGRATION_39_40 = object : Migration(39, 40) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE outbox ADD COLUMN messageId TEXT")
+    }
+}

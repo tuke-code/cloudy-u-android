@@ -178,6 +178,7 @@ import android.widget.Toast
 import androidx.compose.ui.platform.ClipboardManager
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
@@ -225,6 +226,7 @@ import app.sterna.ui.assigned.AssignTaskDialog
 import app.sterna.ui.assigned.MailTasks
 import app.sterna.core.data.tasks.tasksOfMail
 import androidx.compose.material.icons.filled.AssignmentTurnedIn
+import androidx.compose.material.icons.filled.AddTask
 import app.sterna.core.data.settings.AppStyle
 import app.sterna.util.LinkCleaner
 import app.sterna.util.MailDates
@@ -1198,6 +1200,55 @@ private fun MessageActions(
                 leadingIcon = { Icon(Icons.Filled.AssignmentTurnedIn, contentDescription = null) },
                 onClick = { menuOpen = false; assignOpen = true },
             )
+            // #2064 Add to a Task / Add to Event: hand this message to Cloud Tasks, prefilled, with a link back
+            // (cloudmail://message/...). Local only: works with the network off. Not installed: the Assign dialog above
+            // for a task, any calendar app for an event.
+            val leaveOnce = rememberLeaveOnce()
+            val noSubject = stringResource(R.string.reader_no_subject)
+            val tasksMissing = stringResource(R.string.reader_tasks_not_installed)
+            val noCalendar = stringResource(R.string.reader_no_calendar_app)
+            val facts = TaskIntents.MailFacts(
+                accountId = accountId ?: loaded.email.accountId.orEmpty(),
+                emailId = loaded.email.id,
+                subject = loaded.email.subject.orEmpty(),
+                senderName = loaded.email.from.firstOrNull()?.name,
+                senderAddress = loaded.email.from.firstOrNull()?.email,
+                preview = loaded.email.preview,
+            )
+            DropdownMenuItem(
+                text = { Text(stringResource(R.string.reader_add_to_task)) },
+                leadingIcon = { Icon(Icons.Filled.AddTask, contentDescription = null) },
+                modifier = Modifier.testTag("reader_add_to_task"),
+                onClick = {
+                    menuOpen = false
+                    leaveOnce {
+                        val sent = handOffToTasks(context, TaskIntents.newTask(facts, BuildConfig.TASKS_APP_PACKAGE, noSubject))
+                        if (!sent) {
+                            Toast.makeText(context, tasksMissing, Toast.LENGTH_LONG).show()
+                            assignOpen = true
+                        }
+                        sent
+                    }
+                },
+            )
+            DropdownMenuItem(
+                text = { Text(stringResource(R.string.reader_add_to_event)) },
+                leadingIcon = { Icon(Icons.Filled.Event, contentDescription = null) },
+                modifier = Modifier.testTag("reader_add_to_event"),
+                onClick = {
+                    menuOpen = false
+                    val now = System.currentTimeMillis()
+                    val zone = java.time.ZoneId.systemDefault()
+                    leaveOnce {
+                        val sent = handOffToTasks(context, TaskIntents.newEvent(facts, BuildConfig.TASKS_APP_PACKAGE, now, zone, noSubject))
+                        if (!sent) Toast.makeText(context, tasksMissing, Toast.LENGTH_LONG).show()
+                        // Cloud Tasks absent: any calendar app, the link back still in the description.
+                        val left = sent || handOffToTasks(context, TaskIntents.newEvent(facts, null, now, zone, noSubject))
+                        if (!left) Toast.makeText(context, noCalendar, Toast.LENGTH_LONG).show()
+                        left
+                    }
+                },
+            )
             MenuSectionTitle(R.string.menu_section_text_tools)
             // EVERY function is a NAMED entry in this menu (#293) — the owner's "right menu should
             // show all functions as LISTS", "LIST NAMES NOT ICONS". The reading actions are ALSO the
@@ -1796,6 +1847,10 @@ private fun MessageContent(
     // #1837 the core's reader document of the open message (null = the old document).
     val coreDoc by viewModel.coreDoc.collectAsStateWithLifecycle()
     val attachmentStatus by viewModel.attachmentStatus.collectAsStateWithLifecycle()
+    // #2064 step 8: "Not downloaded yet" (header on the phone, body queued) and "Load full message" (a cut body).
+    val bodyNotDownloaded by viewModel.bodyNotDownloaded.collectAsStateWithLifecycle()
+    val bodyCut by viewModel.bodyCut.collectAsStateWithLifecycle()
+    val fullBodyLoading by viewModel.fullBodyLoading.collectAsStateWithLifecycle()
     val calendar by viewModel.calendar.collectAsStateWithLifecycle()
     val ownMessage by viewModel.ownMessage.collectAsStateWithLifecycle()
     val deliveredTo by viewModel.deliveredTo.collectAsStateWithLifecycle()
@@ -2117,7 +2172,7 @@ private fun MessageContent(
                     Text(stringResource(R.string.message_retry))
                 }
             }
-            is MessageState.Loaded -> ConversationBody(
+            is MessageState.Loaded -> { ConversationBody(
                 messages = messages,
                 blockRemote = !showRemote,
                 // Not the same question as `blockRemote`: this one says whether the reader ever had
@@ -2176,6 +2231,16 @@ private fun MessageContent(
                 deliveryTimeline = deliveryTimeline,
                 coreDoc = coreDoc,
             )
+                ReaderBodyFetchRow(
+                    notDownloaded = bodyNotDownloaded,
+                    preview = s.email.preview,
+                    cut = bodyCut,
+                    loadingFull = fullBodyLoading,
+                    onRetry = viewModel::retryBody,
+                    onLoadFull = viewModel::loadFullMessage,
+                    modifier = Modifier.align(Alignment.BottomCenter),
+                )
+            }
         }
     }
     }
@@ -3342,6 +3407,14 @@ private fun ParticipantRow(
             },
         )
     }
+}
+
+/** #2064 start a Cloud Tasks hand-off ([TaskIntents]); false when no app answers it (Cloud Tasks not installed). */
+private fun handOffToTasks(context: Context, spec: TaskIntents.Spec): Boolean = try {
+    context.startActivity(TaskIntents.toIntent(spec))
+    true
+} catch (e: Exception) {
+    false
 }
 
 /** Fire an ACTION_INSERT contacts intent prefilled with [addr]; false if no app can handle it. */

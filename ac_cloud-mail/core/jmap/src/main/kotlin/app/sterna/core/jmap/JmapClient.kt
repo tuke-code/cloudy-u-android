@@ -902,6 +902,100 @@ class JmapClient internal constructor(
         }
     }
 
+    /** #2064 step 4: what one body chunk brought. [emails] holds every object that arrived whole; [cut] is the failure
+     *  that stopped the response (null: it arrived whole); [bytes] and [elapsedMs] feed the link meter. */
+    data class BodyChunk(val emails: List<Email>, val cut: IOException?, val bytes: Long, val elapsedMs: Long)
+
+    /**
+     * #2064 step 4 (design B.5.5): ONE `Email/get` for a body chunk that the caller sized to the link, carrying the body,
+     * the list properties AND every header (`headers`: the origin header and the Autocrypt key are read from it), so a
+     * chunk is one round trip where it was two, and a failed second request can no longer void the first. The call has
+     * its own deadline ([callTimeoutMs], design: body chunk 90 s); a response cut mid-stream still returns the objects of
+     * `list[]` that arrived whole ([PartialJmapList]) with the failure in [BodyChunk.cut], so the caller stores them.
+     * A failure before any byte arrived is thrown.
+     */
+    suspend fun getEmailsWithBodyChunk(
+        session: JmapSession,
+        accountId: String,
+        ids: List<String>,
+        auth: JmapAuth,
+        callTimeoutMs: Long = BODY_CHUNK_CALL_TIMEOUT_MS,
+        // #2064 step 8 (design B.5.5): the body value cap of a weak link; a cut value comes back with isTruncated and the
+        // reader offers "Load full message". Null = no cap (as before).
+        maxBodyValueBytes: Int? = null,
+    ): BodyChunk = withContext(Dispatchers.IO) {
+        withReceiptHeaderFallback(session) { withReceiptHeader ->
+            withUnsubscribeHeaderFallback(session) { withUnsubscribeHeaders ->
+                val payload = buildJsonObject {
+                    putJsonArray("using") {
+                        add(Jmap.CORE_CAPABILITY)
+                        add(Jmap.MAIL_CAPABILITY)
+                    }
+                    putJsonArray("methodCalls") {
+                        addJsonArray {
+                            add("Email/get")
+                            addJsonObject {
+                                put("accountId", accountId)
+                                putJsonArray("ids") { ids.forEach { add(it) } }
+                                putJsonArray("properties") {
+                                    EMAIL_BODY_PROPERTIES.forEach { add(it) }
+                                    add("headers")
+                                    if (withUnsubscribeHeaders) UNSUBSCRIBE_PROPERTIES.forEach { add(it) }
+                                    if (withReceiptHeader) add(RECEIPT_HEADER_PROPERTY)
+                                }
+                                put("fetchHTMLBodyValues", true)
+                                put("fetchTextBodyValues", true)
+                                if (maxBodyValueBytes != null) put("maxBodyValueBytes", maxBodyValueBytes)
+                            }
+                            add("g0")
+                        }
+                    }
+                }
+                val t0 = System.nanoTime()
+                val (text, cut) = postTolerant(session.apiUrl, auth.authorizationHeader(), payload, callTimeoutMs)
+                val elapsedMs = (System.nanoTime() - t0) / 1_000_000
+                val emails = if (cut == null) {
+                    decodeList(text, "Email/get", Email.serializer())
+                } else {
+                    if (text.isEmpty()) throw cut
+                    PartialJmapList.completeObjects(text)
+                        .mapNotNull { runCatching { json.decodeFromString(Email.serializer(), it) }.getOrNull() }
+                }
+                BodyChunk(emails, cut, text.length.toLong(), elapsedMs)
+            }
+        }
+    }
+
+    /** POST that keeps what arrived: the text read so far and the failure that cut it (null when whole). Its own call
+     *  deadline ([callTimeoutMs]); a non-2xx answer throws like [postWithRetry]. */
+    private fun postTolerant(url: String, authHeader: String, payload: JsonObject, callTimeoutMs: Long): Pair<String, IOException?> {
+        val request = Request.Builder()
+            .url(url)
+            .header("Authorization", authHeader)
+            .header("Accept", "application/json")
+            .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+        val call = httpClient.newBuilder().callTimeout(callTimeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS).build()
+        call.newCall(request).execute().use { r ->
+            if (r.code !in 200..299) {
+                val body = runCatching { r.body?.string() }.getOrNull().orEmpty()
+                throw JmapException(
+                    "JMAP request failed: HTTP ${r.code} ${r.message}",
+                    httpCode = r.code,
+                    errorType = JMAP_ERROR_LIMIT.takeIf { r.code == 400 && body.contains(it) },
+                )
+            }
+            val source = r.body?.source() ?: return "" to null
+            val buf = okio.Buffer()
+            return try {
+                while (source.read(buf, 64L * 1024) != -1L) { /* keep reading */ }
+                buf.readUtf8() to null
+            } catch (e: IOException) {
+                buf.readUtf8() to e
+            }
+        }
+    }
+
             /**
              * Asks for the two `header:List-Unsubscribe*` properties and, if the server rejects them, runs
              */
@@ -1079,6 +1173,67 @@ class JmapClient internal constructor(
         // from other rejections, without parsing the human-readable message.
         result.failed[emailId]?.let { throw JmapException("Server rejected the keyword change ($it)", errorType = it) }
         return result.newState
+    }
+
+    /**
+     * #2064 step 3: ONE `Email/set` carrying many updates, each a set of patch paths (`keywords/<k>`, `mailboxIds/<id>`)
+     * set to true or null (RFC 8621 §4.6 patch objects). No `ifInState`: patches commute with other clients' changes, and
+     * a state guard would fail every replay after any unrelated change. The inbox guard of [move] applies: removing the
+     * Inbox is sent only when the same update adds a mailbox the Inbox may be left for. A transport failure THROWS (the
+     * caller keeps its ops queued); per-id refusals come back in [EmailSetResult.failed].
+     */
+    suspend fun emailSetPatches(
+        session: JmapSession,
+        accountId: String,
+        patches: Map<String, Map<String, Boolean?>>,
+        auth: JmapAuth,
+    ): EmailSetResult {
+        if (patches.isEmpty()) return EmailSetResult(null, emptySet(), emptyMap())
+        val guard = inboxGuards[accountId]
+        val args = emailSet(session, auth) {
+            put("accountId", accountId)
+            putJsonObject("update") {
+                patches.forEach { (id, paths) ->
+                    putJsonObject(id) {
+                        val added = paths.filterValues { it == true }.keys.filter { it.startsWith("mailboxIds/") }.map { it.removePrefix("mailboxIds/") }
+                        paths.forEach { (path, value) ->
+                            if (value == null && path.startsWith("mailboxIds/")) {
+                                val box = path.removePrefix("mailboxIds/")
+                                val kept = added.any { inboxSafeRemove(guard, it, box) != null } ||
+                                    (added.isEmpty() && inboxSafeRemove(guard, null, box) != null)
+                                if (!kept) return@forEach
+                            }
+                            if (value == true) put(path, true) else put(path, JsonNull)
+                        }
+                    }
+                }
+            }
+        }
+        return emailSetResult(args)
+    }
+
+    /**
+     * #2064 step 9: is a message with this Message-ID on the server? One `Email/query` with a header filter (RFC 8621
+     * §4.4.1), limit 1. Used to settle an interrupted send without sending it twice. Throws on a transport failure.
+     */
+    suspend fun emailExistsByMessageId(session: JmapSession, accountId: String, messageId: String, auth: JmapAuth): Boolean {
+        val bare = messageId.trim().removePrefix("<").removeSuffix(">")
+        val payload = buildJsonObject {
+            putJsonArray("using") { add(Jmap.CORE_CAPABILITY); add(Jmap.MAIL_CAPABILITY) }
+            putJsonArray("methodCalls") {
+                addJsonArray {
+                    add("Email/query")
+                    addJsonObject {
+                        put("accountId", accountId)
+                        putJsonObject("filter") { putJsonArray("header") { add("Message-ID"); add("<$bare>") } }
+                        put("limit", 1)
+                    }
+                    add("q0")
+                }
+            }
+        }
+        val ids = methodResponseArgs(postJmap(session, auth, payload), "Email/query")["ids"]?.jsonArray
+        return ids != null && ids.isNotEmpty()
     }
 
     /** Convenience for the \$seen keyword. Returns the new `Email/set` state. */
@@ -1287,6 +1442,56 @@ class JmapClient internal constructor(
         val type = args["notCreated"]?.jsonObject?.get("new")?.jsonObject
             ?.get("type")?.jsonPrimitive?.content
         throw JmapException("Couldn't create the '$name' folder" + (type?.let { " ($it)" } ?: ""))
+    }
+
+    /**
+     * #2064 (design B.8 "Replay": mailbox ops go first): ONE `Mailbox/set` for the folder changes queued on the phone.
+     * [create] maps each folder's creation id (its local id) to its name and parent; a parent created in the same request
+     * is named by reference (`#<creationId>`, RFC 8620 §5.3). [rename] maps a server id to its new name. Per-object
+     * answers come back, never an exception for one refused folder; a transport failure throws.
+     */
+    suspend fun setMailboxes(
+        session: JmapSession,
+        accountId: String,
+        auth: JmapAuth,
+        create: Map<String, Pair<String, String?>>,
+        rename: Map<String, String>,
+    ): MailboxSetOutcome = withContext(Dispatchers.IO) {
+        val payload = buildJsonObject {
+            putJsonArray("using") {
+                add(Jmap.CORE_CAPABILITY)
+                add(Jmap.MAIL_CAPABILITY)
+            }
+            putJsonArray("methodCalls") {
+                addJsonArray {
+                    add("Mailbox/set")
+                    addJsonObject {
+                        put("accountId", accountId)
+                        if (create.isNotEmpty()) putJsonObject("create") {
+                            for ((cid, spec) in create) putJsonObject(cid) {
+                                put("name", spec.first)
+                                put("isSubscribed", true)
+                                if (spec.second != null) put("parentId", spec.second)
+                            }
+                        }
+                        if (rename.isNotEmpty()) putJsonObject("update") {
+                            for ((id, name) in rename) putJsonObject(id) { put("name", name) }
+                        }
+                    }
+                    add("m0")
+                }
+            }
+        }
+        val args = methodResponseArgs(postJmap(session, auth, payload), "Mailbox/set")
+        fun errors(key: String): Map<String, String> = args[key]?.let { it as? JsonObject }.orEmpty()
+            .mapValues { (it.value as? JsonObject)?.get("type")?.jsonPrimitive?.contentOrNull ?: "refused" }
+        MailboxSetOutcome(
+            created = args["created"]?.let { it as? JsonObject }.orEmpty()
+                .mapNotNull { (cid, v) -> (v as? JsonObject)?.get("id")?.jsonPrimitive?.contentOrNull?.let { cid to it } }.toMap(),
+            notCreated = errors("notCreated"),
+            updated = args["updated"]?.let { it as? JsonObject }?.keys.orEmpty(),
+            notUpdated = errors("notUpdated"),
+        )
     }
 
             /**
@@ -1653,6 +1858,8 @@ class JmapClient internal constructor(
                  *  folding here would put literal CRLFs inside a JSON string. Whether an account may
                  *  announce its key at all is decided in core/data, never here. */
         autocryptHeader: String? = null,
+        /** #2064 step 9: the Message-ID the outbox minted (with or without angle brackets); null = the server mints one. */
+        messageId: String? = null,
     ): String? = withContext(Dispatchers.IO) {
         withAutocryptHeaderFallback(session, autocryptHeader != null) { withAutocryptHeader, point ->
             val payload = buildJsonObject {
@@ -1668,6 +1875,7 @@ class JmapClient internal constructor(
                             put("accountId", accountId)
                             putJsonObject("create") {
                                 putJsonObject("draft") {
+                                    messageId?.let { id -> putJsonArray("messageId") { add(id.trim().removePrefix("<").removeSuffix(">")) } }
                                     putJsonArray("from") { addJsonObject { addAddress(from) } }
                                     putJsonArray("to") { to.forEach { addJsonObject { addAddress(it) } } }
                                     if (cc.isNotEmpty()) {
@@ -2131,6 +2339,79 @@ class JmapClient internal constructor(
             }
             val body = response.body ?: return@use ByteArray(0)
             readAtMost(body.byteStream(), maxBytes)
+        }
+    }
+
+    /** #2064 step 7: the blob is gone on the server (404): its message changed; retrying cannot help. */
+    class BlobGoneException(message: String) : IOException(message)
+
+    /** #2064 step 7: how one resumable download ended. [resumed] = the server answered a Range request with 206. */
+    data class BlobFetch(val bytes: Long, val resumed: Boolean, val restarted: Boolean)
+
+    /**
+     * #2064 step 7 (design B.5.6): download a blob into [dest] so a dropped connection costs only what it did not
+     * deliver. Bytes go to `dest.part`, flushed every 64 KB; a later call with a non-empty `.part` asks
+     * `Range: bytes=<have>-`: a 206 appends, a 200 restarts the file from byte 0 (the server ignored the range: never
+     * appended, so never corrupt), a 404 throws [BlobGoneException] (permanent). Complete = the stream ended (and, when
+     * [expectedSize] is known, the length matches): then the `.part` is renamed atomically. A JMAP blobId is immutable
+     * content, so no validator is needed. [onProgress] gets the bytes held after each flush (the ledger's haveBytes).
+     */
+    fun downloadBlobToFile(
+        session: JmapSession,
+        accountId: String,
+        blobId: String,
+        type: String?,
+        name: String?,
+        auth: JmapAuth,
+        dest: java.io.File,
+        expectedSize: Long? = null,
+        maxBytes: Long = DownloadLimits.ATTACHMENT_MAX_BYTES,
+        onProgress: (Long) -> Unit = {},
+    ): BlobFetch {
+        val template = session.downloadUrl ?: throw JmapException("Server has no downloadUrl")
+        val url = template
+            .replace("{accountId}", accountId)
+            .replace("{blobId}", blobId)
+            .replace("{type}", encodePathSegment(type ?: "application/octet-stream"))
+            .replace("{name}", encodePathSegment(name ?: "attachment"))
+        dest.parentFile?.mkdirs()
+        val part = java.io.File(dest.path + ".part")
+        val have = if (part.isFile) part.length() else 0L
+        val builder = Request.Builder().url(url).header("Authorization", auth.authorizationHeader())
+        if (have > 0) builder.header("Range", "bytes=$have-")
+        httpClient.newCall(builder.build()).execute().use { response ->
+            if (response.code == 404) {
+                part.delete()
+                throw BlobGoneException("Blob gone on the server (HTTP 404)")
+            }
+            if (response.code == 416 && expectedSize != null && have == expectedSize) {
+                // Everything had arrived already; only the rename was missing.
+                if (!part.renameTo(dest)) throw IOException("rename failed")
+                return BlobFetch(have, resumed = true, restarted = false)
+            }
+            if (!response.isSuccessful) throw JmapException("Download failed: HTTP ${response.code} ${response.message}", httpCode = response.code)
+            val resumed = response.code == 206 && have > 0
+            val restarted = have > 0 && !resumed
+            val start = if (resumed) have else 0L
+            val body = response.body ?: throw IOException("no body")
+            var total = start
+            java.io.FileOutputStream(part, resumed).use { out ->
+                val buf = ByteArray(64 * 1024)
+                val input = body.byteStream()
+                while (true) {
+                    val n = input.read(buf)
+                    if (n < 0) break
+                    out.write(buf, 0, n)
+                    total += n
+                    if (total > maxBytes) throw ContentTooLargeException("Download is over the $maxBytes limit.", bytes = total, maxBytes = maxBytes)
+                    out.flush()
+                    onProgress(total)
+                }
+            }
+            if (expectedSize != null && total != expectedSize) throw IOException("short blob: $total of $expectedSize")
+            if (dest.exists()) dest.delete()
+            if (!part.renameTo(dest)) throw IOException("rename failed")
+            return BlobFetch(total, resumed, restarted)
         }
     }
 
@@ -2758,6 +3039,8 @@ class JmapClient internal constructor(
 
         /** RFC 8620 §3.6.1 request-level limit error (e.g. Stalwart's maxConcurrentRequests). */
         private const val JMAP_ERROR_LIMIT = "urn:ietf:params:jmap:error:limit"
+        /** #2064 step 4 (design B.5.1): the deadline of one body chunk request. */
+        const val BODY_CHUNK_CALL_TIMEOUT_MS = 90_000L
 
                 /**
                  * RFC 8620 §3.6.1's `error:limit` or a plain 429 — the ONE failure
@@ -2852,6 +3135,8 @@ class JmapClient internal constructor(
             .addInterceptor(EndpointRouteInterceptor(FleetTransport.router))
             .addNetworkInterceptor(FleetBearerInterceptor(FleetTransport.router, FleetTransport.bearers))
             .addNetworkInterceptor(GatewayCookieInterceptor())
+            // #2064 step 7: the bytes of a counted background run (BackgroundNet), the core's included.
+            .addNetworkInterceptor(ByteCount.Interceptor2064())
             .build()
     }
 }
@@ -3020,3 +3305,11 @@ internal fun walkReachedBefore(page: List<Email>, beforeMillis: Long): Boolean {
     val ms = runCatching { java.time.Instant.parse(oldest).toEpochMilli() }.getOrNull() ?: return false
     return ms < beforeMillis
 }
+
+/** #2064: what one `Mailbox/set` of queued folder ops answered: creation id -> server id, and the refusals by type. */
+data class MailboxSetOutcome(
+    val created: Map<String, String> = emptyMap(),
+    val notCreated: Map<String, String> = emptyMap(),
+    val updated: Set<String> = emptySet(),
+    val notUpdated: Map<String, String> = emptyMap(),
+)

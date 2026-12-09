@@ -76,6 +76,21 @@ object DataFactory {
                 // #1837 the Rust mail core (JMAP accounts; IMAP keeps the old path in phase 1).
                 mailCore = app.sterna.core.data.mail.RustMailEngine.create(appContext),
                 emailPartDao = database.emailPartDao(),
+                // #2064 step 2: the persisted session per account.
+                jmapSessionDao = database.jmapSessionDao(),
+                // #2064 step 3: user actions local first, replayed from the durable log.
+                pendingOps = app.sterna.core.data.mail.PendingOps(app.sterna.core.data.db.RoomOpsSql(database)),
+                pendingOpDao = database.pendingOpDao(),
+                // #2064 step 4: the link meter's measurements.
+                linkStatsStore = app.sterna.core.data.db.SqlLinkStatsStore(app.sterna.core.data.db.RoomOpsSql(database)),
+                // #2064 step 5: one ledger of content bytes across every store (the 90-day / 3 GB rule).
+                contentLedger = app.sterna.core.data.mail.ContentLedger(app.sterna.core.data.db.RoomOpsSql(database)),
+                // #2064 step 8: the stored bodies' text, searchable offline.
+                bodyIndex = app.sterna.core.data.mail.BodyIndex(app.sterna.core.data.db.RoomOpsSql(database)),
+                // #2064 step 11: the weekly integrity check.
+                integrity = app.sterna.core.data.mail.MailIntegrity(app.sterna.core.data.db.RoomOpsSql(database)),
+                // #2064 step 8: keywords, conversations and the fetch queue from the phone.
+                localReads = database.localReadsDao(),
             ),
             storageRepository = StorageRepository(
                 appContext, database.emailDao(), database.emailFtsDao(), database.emailBodyDao(),

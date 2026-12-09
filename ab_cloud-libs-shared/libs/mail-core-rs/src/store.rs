@@ -19,7 +19,20 @@
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
 
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
+
+/// #2064 step 5 (design B.4.6): the ladder. Each step runs in its own transaction and the version is written only after
+/// its step committed; every statement is idempotent (a column add is skipped when the column exists), so a crash between
+/// the commit and the version write replays the step harmlessly. Before this, `user_version` was written unconditionally
+/// and a new column on an existing table silently never reached an installed phone.
+pub const MIGRATIONS: &[(i64, &[&str])] = &[
+    // v2: resumable mailbox walks and the queryChanges verifier (design B.3 core sync_state).
+    (2, &[
+        "ALTER TABLE sync_state ADD COLUMN walk_position INTEGER",
+        "ALTER TABLE sync_state ADD COLUMN walk_query_state TEXT",
+        "ALTER TABLE sync_state ADD COLUMN verified_ms INTEGER",
+    ]),
+];
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value INTEGER NOT NULL);
@@ -154,13 +167,121 @@ impl Store {
             Connection::open(path).map_err(err)?
         };
         conn.busy_timeout(std::time::Duration::from_secs(10)).map_err(err)?;
+        let found: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).map_err(err)?;
+        if found == 0 {
+            // #2064 step 5: a new file: freed pages go back to the file system after an eviction (incremental_vacuum); only a
+            // file with no table yet can take this mode without a full VACUUM, so it is set before anything else.
+            let _ = conn.execute_batch("PRAGMA auto_vacuum=INCREMENTAL;");
+        }
         // WAL: the UI's reads never wait for a sync's writes (a reader connection, jni_api), and a crash loses no commit.
         let _: String = conn.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0)).unwrap_or_default();
         conn.execute_batch("PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY;").map_err(err)?;
         conn.execute_batch(SCHEMA).map_err(err)?;
-        conn.execute_batch(&format!("PRAGMA user_version={SCHEMA_VERSION};")).map_err(err)?;
+        // The v1 tables exist now (created above, or there already): a new or unversioned file is v1, then the ladder.
+        if found == 0 {
+            conn.execute_batch("PRAGMA user_version=1;").map_err(err)?;
+        }
+        migrate(&conn, found.max(1), MIGRATIONS)?;
         Ok(Store { conn })
     }
+}
+
+/// Apply every step of [steps] above [from], in order (see [MIGRATIONS]).
+pub fn migrate(conn: &Connection, from: i64, steps: &[(i64, &[&str])]) -> Result<i64, String> {
+    let mut at = from;
+    for (v, stmts) in steps {
+        if *v <= at {
+            continue;
+        }
+        let tx = conn.unchecked_transaction().map_err(err)?;
+        for sql in stmts.iter() {
+            if let Some((table, column)) = added_column(sql) {
+                if has_column(&tx, table, column)? {
+                    continue;
+                }
+            }
+            tx.execute_batch(sql).map_err(|e| format!("migration v{v}: {e}"))?;
+        }
+        tx.commit().map_err(err)?;
+        conn.execute_batch(&format!("PRAGMA user_version={v};")).map_err(err)?;
+        at = *v;
+    }
+    Ok(at)
+}
+
+/// `ALTER TABLE t ADD COLUMN c ...` -> (t, c).
+fn added_column(sql: &str) -> Option<(&str, &str)> {
+    let w: Vec<&str> = sql.split_whitespace().collect();
+    if w.len() >= 6 && w[0].eq_ignore_ascii_case("ALTER") && w[3].eq_ignore_ascii_case("ADD") && w[4].eq_ignore_ascii_case("COLUMN") {
+        Some((w[2], w[5]))
+    } else {
+        None
+    }
+}
+
+fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool, String> {
+    let mut st = conn.prepare(&format!("PRAGMA table_info({table})")).map_err(err)?;
+    let names: Vec<String> = st.query_map([], |r| r.get::<_, String>(1)).map_err(err)?.filter_map(Result::ok).collect();
+    Ok(names.iter().any(|n| n == column))
+}
+
+// ── #2064 step 5: content for the app's ledger ─────────────────────────────────────────────────────────────────────────
+
+/// Every message of [account] that has content stored here, with its real bytes per table (text as UTF-8): the app's
+/// content ledger counts them against the 3 GB rule (design B.6: before this the core's content was in no total).
+pub fn content_rows(conn: &Connection, account: &str) -> Result<Value, String> {
+    let mut st = conn
+        .prepare(
+            "WITH ids AS (SELECT email_id FROM bodies WHERE account = ?1 UNION SELECT email_id FROM raw_messages WHERE account = ?1 \
+             UNION SELECT email_id FROM reader_docs WHERE account = ?1) \
+             SELECT i.email_id, \
+               COALESCE((SELECT m.received_ms FROM messages m WHERE m.account = ?1 AND m.id = i.email_id), 0), \
+               COALESCE((SELECT COALESCE(length(CAST(b.text_body AS BLOB)), 0) + COALESCE(length(CAST(b.html_body AS BLOB)), 0) \
+                 + COALESCE(length(CAST(b.raw_json AS BLOB)), 0) FROM bodies b WHERE b.account = ?1 AND b.email_id = i.email_id), 0), \
+               COALESCE((SELECT SUM(length(r.raw)) FROM raw_messages r WHERE r.account = ?1 AND r.email_id = i.email_id), 0), \
+               COALESCE((SELECT SUM(length(CAST(d.fragment AS BLOB)) + COALESCE(length(CAST(d.text_body AS BLOB)), 0)) \
+                 FROM reader_docs d WHERE d.account = ?1 AND d.email_id = i.email_id), 0) \
+             FROM ids i",
+        )
+        .map_err(err)?;
+    let rows: Vec<Value> = st
+        .query_map(params![account], |r| {
+            Ok(serde_json::json!({
+                "id": r.get::<_, String>(0)?, "receivedMs": r.get::<_, i64>(1)?,
+                "body": r.get::<_, i64>(2)?, "raw": r.get::<_, i64>(3)?, "doc": r.get::<_, i64>(4)?,
+            }))
+        })
+        .map_err(err)?
+        .filter_map(Result::ok)
+        .collect();
+    Ok(serde_json::json!({ "rows": rows }))
+}
+
+/// Delete the content the app's ledger evicted: per id, the kinds named (CORE_BODY -> bodies, CORE_RAW -> raw_messages,
+/// CORE_DOC -> reader_docs), in one transaction; headers, membership and state are never touched. Then up to 2000 free
+/// pages go back to the file system (a no-op on a file without incremental auto-vacuum).
+pub fn evict_content(conn: &Connection, account: &str, items: &[(String, Vec<String>)]) -> Result<Value, String> {
+    let tx = conn.unchecked_transaction().map_err(err)?;
+    let mut n = 0usize;
+    for (id, kinds) in items {
+        for k in kinds {
+            let table = match k.as_str() {
+                "CORE_BODY" => "bodies",
+                "CORE_RAW" => "raw_messages",
+                "CORE_DOC" => "reader_docs",
+                _ => continue,
+            };
+            n += tx.execute(&format!("DELETE FROM {table} WHERE account = ?1 AND email_id = ?2"), params![account, id]).map_err(err)?;
+        }
+    }
+    tx.commit().map_err(err)?;
+    // incremental_vacuum frees one page per step: it is stepped to the end (a single step frees one page).
+    if let Ok(mut st) = conn.prepare("PRAGMA incremental_vacuum(2000)") {
+        if let Ok(mut rows) = st.query([]) {
+            while let Ok(Some(_)) = rows.next() {}
+        }
+    }
+    Ok(serde_json::json!({ "deleted": n }))
 }
 
 /// The next write batch's sequence number (store-wide, monotonic).
@@ -434,6 +555,53 @@ pub fn upsert_email(conn: &Connection, account: &str, v: &Value, seq: i64) -> Re
         .map_err(err)?;
     }
     Ok(())
+}
+
+/// #2064 step 6 (design B.5.2): an `updated` message re-read with only its two mutable properties (`mailboxIds`,
+/// `keywords`): they are merged into the stored object (every other field kept), the flag columns and the memberships
+/// follow, the row carries [seq]. Answers false when the message is not stored (the caller fetches it whole).
+pub fn patch_email(conn: &Connection, account: &str, v: &Value, seq: i64) -> Result<bool, String> {
+    let id = v.get("id").and_then(Value::as_str).ok_or("email without id")?;
+    let stored: Option<(String, i64)> = conn
+        .query_row(
+            "SELECT json, received_ms FROM messages WHERE account = ?1 AND id = ?2",
+            params![account, id],
+            |r| Ok((r.get::<_, Option<String>>(0)?.unwrap_or_else(|| "{}".into()), r.get(1)?)),
+        )
+        .optional()
+        .map_err(err)?;
+    let Some((json, received_ms)) = stored else { return Ok(false) };
+    let mut obj: Value = serde_json::from_str(&json).unwrap_or_else(|_| serde_json::json!({ "id": id }));
+    for k in ["keywords", "mailboxIds"] {
+        if let Some(x) = v.get(k) {
+            obj[k] = x.clone();
+        }
+    }
+    conn.execute(
+        "UPDATE messages SET seen = ?3, flagged = ?4, draft = ?5, keywords = ?6, json = ?7, seq = ?8 WHERE account = ?1 AND id = ?2",
+        params![
+            account,
+            id,
+            kw(&obj, "$seen"),
+            kw(&obj, "$flagged"),
+            kw(&obj, "$draft"),
+            obj.get("keywords").filter(|x| !x.is_null()).map(|x| x.to_string()),
+            obj.to_string(),
+            seq
+        ],
+    )
+    .map_err(err)?;
+    if let Some(now) = mailbox_ids_of(v) {
+        set_membership(conn, account, id, &now, received_ms, seq)?;
+    }
+    Ok(true)
+}
+
+pub fn has_message(conn: &Connection, account: &str, id: &str) -> Result<bool, String> {
+    conn.query_row("SELECT 1 FROM messages WHERE account = ?1 AND id = ?2", params![account, id], |_| Ok(()))
+        .optional()
+        .map(|o| o.is_some())
+        .map_err(err)
 }
 
 /// Make [email]'s memberships exactly [now]: the ones it left become tombstones at [seq], the ones it joined lose theirs.
@@ -728,6 +896,56 @@ pub fn unraw_newest(conn: &Connection, account: &str, mailbox: &str, n: usize, m
     rows.collect::<Result<Vec<_>, _>>().map_err(err)
 }
 
+/// #2064 step 6 (design B.5.6): where an unfinished walk of [mailbox] stopped, and the query state it was walking. Valid
+/// only while the server's query state is the same (the caller compares); None = start at 0.
+pub fn walk_position(conn: &Connection, account: &str, mailbox: &str) -> Result<Option<(usize, String)>, String> {
+    let r: Option<(Option<i64>, Option<String>)> = conn
+        .query_row(
+            "SELECT walk_position, walk_query_state FROM sync_state WHERE account = ?1 AND mailbox_id = ?2",
+            params![account, mailbox],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(err)?;
+    Ok(match r {
+        Some((Some(p), Some(q))) if p > 0 && !q.is_empty() => Some((p as usize, q)),
+        _ => None,
+    })
+}
+
+/// Written after every committed page of a walk (so a kill resumes there); [position] None clears it (the walk ended).
+pub fn set_walk_position(conn: &Connection, account: &str, mailbox: &str, position: Option<(usize, &str)>) -> Result<(), String> {
+    conn.execute(
+        "INSERT INTO sync_state(account, mailbox_id, walk_position, walk_query_state) VALUES(?1, ?2, ?3, ?4)
+         ON CONFLICT(account, mailbox_id) DO UPDATE SET walk_position = excluded.walk_position, walk_query_state = excluded.walk_query_state",
+        params![account, mailbox, position.map(|p| p.0 as i64), position.map(|p| p.1)],
+    )
+    .map_err(err)
+    .map(|_| ())
+}
+
+/// When the verifier last confirmed [mailbox] (design B.5.3), and the query state it confirmed.
+pub fn verified_ms(conn: &Connection, account: &str, mailbox: &str) -> Result<Option<i64>, String> {
+    conn.query_row(
+        "SELECT verified_ms FROM sync_state WHERE account = ?1 AND mailbox_id = ?2",
+        params![account, mailbox],
+        |r| r.get::<_, Option<i64>>(0),
+    )
+    .optional()
+    .map(|o| o.flatten())
+    .map_err(err)
+}
+
+pub fn set_verified(conn: &Connection, account: &str, mailbox: &str, query_state: &str, local: i64, now_ms: i64) -> Result<(), String> {
+    conn.execute(
+        "UPDATE sync_state SET verified_ms = ?3, query_state = ?4, local_count = ?5, server_total = ?5, last_sync_ms = ?3
+         WHERE account = ?1 AND mailbox_id = ?2",
+        params![account, mailbox, now_ms, query_state, local],
+    )
+    .map_err(err)
+    .map(|_| ())
+}
+
 /// Every mailbox of [account] must be re-read whole (the Email state was lost): set before the walks, cleared by each walk.
 pub fn mark_refresh_all(conn: &Connection, account: &str, now_ms: i64) -> Result<(), String> {
     for id in mailbox_ids(conn, account)? {
@@ -735,6 +953,8 @@ pub fn mark_refresh_all(conn: &Connection, account: &str, now_ms: i64) -> Result
         s.refresh_pending = true;
         s.complete = false;
         put_sync_state(conn, account, &id, &s, false, now_ms)?;
+        // #2064 step 6: a walk stopped before the state was lost must not resume past pages it never re-read.
+        set_walk_position(conn, account, &id, None)?;
     }
     Ok(())
 }

@@ -73,6 +73,8 @@ class RustMailEngine(
         // One refresh syncs many folders and each asks for a core pass: a COMPLETE pass of this account that finished less than
         // this long ago answers the later ones (the folder projections still run), so a refresh costs one incremental sync, not one per folder.
         coalesceMs: Long = 0L,
+        // #2064 step 6: the pass sized by the link and its cost ([SyncScheduler.plan]); null = the fixed pre-#2064 sizes.
+        plan: CorePassPlan? = null,
     ): CoreSyncReport = mutex.withLock {
         val last = lastComplete[localAccountId]
         if (coalesceMs > 0 && last != null && System.currentTimeMillis() - last.first < coalesceMs) {
@@ -84,7 +86,9 @@ class RustMailEngine(
         withContext(Dispatchers.IO) {
             val transport = transportFor(client, session, jmapAccountId, auth)
             val batch = session.getBatchSize()
-            val config = buildJsonObject {
+            val config = if (plan != null) {
+                SyncScheduler.coreConfig(plan, localAccountId, jmapAccountId, client.emailListProperties(), budgetMs)
+            } else buildJsonObject {
                 put("account", localAccountId)
                 put("jmapAccountId", jmapAccountId)
                 putJsonArray("properties") { client.emailListProperties().forEach { add(it) } }
@@ -189,6 +193,48 @@ class RustMailEngine(
         }.onFailure { log("search $localAccountId: core failed, Room index only: ${it.message}") }.getOrNull()
     }
 
+    /**
+     * #2064 step 5: the content this store holds per message (real bytes per table), for the content ledger. Null when the
+     * core cannot answer (an older core without the op, or no core): the ledger then counts what it can see.
+     */
+    suspend fun contentRows(localAccountId: String): List<ContentLedger.CoreContent>? = withContext(Dispatchers.IO) {
+        runCatching {
+            val o = JSON.parseToJsonElement(
+                MailCore.query(dbPath, buildJsonObject { put("op", "contentRows"); put("account", localAccountId) }.toString()).getOrThrow(),
+            ).jsonObject
+            o["rows"]!!.jsonArray.map { r ->
+                val x = r.jsonObject
+                ContentLedger.CoreContent(
+                    emailId = x["id"]!!.jsonPrimitive.content,
+                    receivedMs = x["receivedMs"]!!.jsonPrimitive.long,
+                    bodyBytes = x["body"]!!.jsonPrimitive.long,
+                    rawBytes = x["raw"]!!.jsonPrimitive.long,
+                    docBytes = x["doc"]!!.jsonPrimitive.long,
+                )
+            }
+        }.onFailure { log("contentRows $localAccountId: ${it.message}") }.getOrNull()
+    }
+
+    /** #2064 step 5: delete what the content ledger evicted ([kinds] per id: CORE_BODY, CORE_RAW, CORE_DOC). Headers stay. */
+    suspend fun evictContent(localAccountId: String, kinds: Map<String, Set<String>>) = mutex.withLock {
+        withContext(Dispatchers.IO) {
+            runCatching {
+                MailCore.query(
+                    dbPath,
+                    buildJsonObject {
+                        put("op", "evictContent"); put("account", localAccountId)
+                        put("items", kotlinx.serialization.json.JsonArray(kinds.map { (id, k) ->
+                            buildJsonObject {
+                                put("id", id)
+                                put("kinds", kotlinx.serialization.json.JsonArray(k.map { kotlinx.serialization.json.JsonPrimitive(it) }))
+                            }
+                        }))
+                    }.toString(),
+                ).getOrThrow()
+            }.onFailure { log("evictContent $localAccountId: ${it.message}") }
+        }
+    }
+
     /** Every row of an account that left the app. */
     suspend fun dropAccount(localAccountId: String) = mutex.withLock {
         withContext(Dispatchers.IO) {
@@ -259,7 +305,8 @@ class RustMailEngine(
         val upserted = ArrayList<String>()
         val removed = ArrayList<String>()
         var rounds = 0
-        var (seq, id) = cursors.load(localAccountId, mailboxId) ?: (0L to "")
+        // #2064 step 3: the cursor in sterna.db (written with the rows) first; the older SharedPreferences cursor once, as a fallback.
+        var (seq, id) = roomCursor(emailDao, localAccountId, mailboxId) ?: cursors.load(localAccountId, mailboxId) ?: (0L to "")
         var complete = false
         while (true) {
             rounds++
@@ -272,9 +319,10 @@ class RustMailEngine(
                     beforeWrite()
                     // #1837: beside the row (filed under its primary mailbox) the message's whole set of server mailboxes, so a label lists it too.
                     val memberships = plan.rows.filter { it.first.mailboxIds.isNotEmpty() }.associate { it.first.id to it.first.mailboxIds.keys }
-                    emailDao.applyProjection(
-                        localAccountId, plan.gone,
+                    emailDao.applyProjectionAt(
+                        localAccountId, mailboxId, plan.gone,
                         plan.rows.map { (e, filedUnder) -> e.toEntity(localAccountId, filedUnder) }, memberships,
+                        page.nextSeq, page.nextId,
                     )
                     plan.rows.forEach { (e, filedUnder) -> if (filedUnder == mailboxId && e.id !in inRoom) upserted += e.id }
                     removed += plan.gone
@@ -284,6 +332,7 @@ class RustMailEngine(
                 if (!page.more) break
             }
             cursors.save(localAccountId, mailboxId, seq, id)
+            runCatching { emailDao.saveProjectionCursor(localAccountId, mailboxId, seq, id) }
             val count = counts(localAccountId)[mailboxId]
             complete = count?.complete == true
             val roomIds = emailDao.idsForMailbox(localAccountId, mailboxId).toHashSet()
@@ -314,6 +363,11 @@ class RustMailEngine(
             }
         }
     }
+
+    private suspend fun roomCursor(emailDao: EmailDao, account: String, mailbox: String): Pair<Long, String>? = runCatching {
+        val seq = emailDao.projectionCursorSeq(account, mailbox) ?: return@runCatching null
+        seq to (emailDao.projectionCursorLastId(account, mailbox) ?: "")
+    }.getOrNull()
 
     /** Every member id of the mailbox, and the ones of them the filing rule ([FolderFiling]) files under it. */
     private suspend fun members(localAccountId: String, mailboxId: String): Pair<Set<String>, Set<String>> {
@@ -454,10 +508,13 @@ data class CoreSyncReport(
     val ms: Long,
     val complete: Boolean,
     val raw: JsonObject,
+    /** #2064 step 6: never-walked mailboxes whose newest headers came first; mailboxes the queryChanges verifier confirmed. */
+    val heads: Int = 0,
+    val verified: Int = 0,
 ) {
     val summary: String
         get() = "mode=$mode fetched=$fetched removed=$removed walks=$walks gaps=$gaps bodies=$bodies requests=$requests " +
-            "${ms}ms complete=$complete"
+            "${ms}ms complete=$complete heads=$heads verified=$verified"
 
     companion object {
         private val JSON = Json { ignoreUnknownKeys = true }
@@ -477,6 +534,8 @@ data class CoreSyncReport(
                 ms = o["ms"]?.jsonPrimitive?.long ?: 0L,
                 complete = o["complete"]?.jsonPrimitive?.boolean ?: false,
                 raw = o,
+                heads = i("heads"),
+                verified = i("verified"),
             )
         }
     }

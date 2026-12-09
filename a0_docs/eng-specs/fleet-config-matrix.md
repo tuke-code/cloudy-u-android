@@ -24,7 +24,7 @@ DataStore / Room stores and declared files it cannot move yet.
 | cloud-browser | `com.diegonmarcos.cloudbrowser` | 18 | 0 | 100% |
 | cloud-c3-webserver | `com.diegonmarcos.cloudwebserver` | 9 | 0 | 100% |
 | cloud-media-center | `com.diegonmarcos.cloudmediacenter` | 4 | 0 | 100% |
-| cloud-c3 | `com.diegonmarcos.cloudc3` | 14 | 0 | 100% |
+| cloud-c3 | `com.diegonmarcos.cloudc3` | 15 | 0 | 100% |
 | cloud-calc | `com.diegonmarcos.cloudcalc` | 18 | 0 | 100% |
 | cloud-camera | `cld.camera` | 11 | 0 | 100% |
 | cloud-canvas | `com.diegonmarcos.cloudcanvas` | 11 | 0 | 100% |
@@ -58,7 +58,7 @@ DataStore / Room stores and declared files it cannot move yet.
 | capital-stack-finterminal | `com.diegonmarcos.capitalfinterm` | 5 | 0 | 100% |
 | hardtech-cad | `com.diegonmarcos.hardtechcad` | 5 | 0 | 100% |
 | hardtech-biomed | `com.diegonmarcos.hardtechbiomed` | 5 | 0 | 100% |
-| **fleet** | | **464** | **58** | **88%** |
+| **fleet** | | **465** | **58** | **88%** |
 
 ## cloud-superapp — `com.diegonmarcos.superapp`
 
@@ -85,7 +85,7 @@ Module `aa_cloud-superapp`; libs: lib-adb-grants, lib-adb-readiness, lib-adb-she
 | `cloudflare_keys` | encrypted | secret (keys: mesh_key_stash→secret, one_endpoint→device, one_id→device, one_license→secret, one_peer→device, one_priv→secret, one_token→secret, one_v4→device, one_v6→device, warp_endpoint→device, warp_id→device, warp_license→secret, warp_peer→device, warp_priv→secret, warp_token→secret, warp_v4→device, warp_v6→device) | yes | #1074 EncryptedSharedPreferences holding the Cloudflare WARP / Cloudflare One device registrations of THIS phone: the WireGuard private key generated here, the device token and licence the API returned, the peer, endpoint and addresses, and the mesh interface key parked while a Cloudflare profile borrows the engine's one key slot. A registration names one device, so none of it migrates. |
 | `dagu_prefs` | encrypted | config (keys: bearer_token→secret) | yes | Dagu server URL and user label are account links; bearer_token is a credential. |
 | `dagu_prefs_fallback` | prefs | config (keys: bearer_token→secret) | yes | Plain-prefs fallback of dagu_prefs (same keys). |
-| `data_usage_history` | prefs | device | no | Per-app/sub data usage history measured on this device. |
+| `data_usage_history` | prefs | device | no | Per-app/sub data usage history measured on this device. The SuperApp's Configs > Cache & Data reads it to list and clear the ledger (SuperAppCacheDetails.USAGE_PREFS). |
 | `dev_control` | prefs | config (keys: token→device) | yes | Dev-control server enable and port; token is a credential. |
 | `dev_verifier` | prefs | device | no | libs:perms DevVerifier: the last reading of the developer-options / debugging state on THIS phone (state, until, short detail, when read). A device observation, meaningless on another phone. |
 | `device_tuning` | prefs | device | no | DeviceTuning engine (aa_cloud-superapp/data/device-tuning.json): per-entry APPLIED/PENDING/FAILED state, detail and timestamp of the Android device tuning applied through the SuperApp's own ADB shell (phantom process killer off). Device-bound: a new phone re-applies from the declaration. |
@@ -176,6 +176,7 @@ Module `aa_cloud-superapp`; libs: lib-adb-grants, lib-adb-readiness, lib-adb-she
 | `wd_keepalive` | prefs | config | yes | Wireless-debugging keepalive switch (`enabled`), the owner's choice in Configs ▸ Controls. |
 | `wd_keepalive_status` | prefs | device | no | Wireless-debugging keepalive worker status (ready, last tick/reconnect/failure times). |
 | `wd_keeper` | prefs | device | no | #1467 Keep wireless debugging on: the shared keeper's armed flag, write-permission flag and leader heartbeat; per-install state the keeper rebuilds from each app's switch, so it never migrates. |
+| `weather_country_cache` | prefs | device | no | #2053 Cloud SuperApp Notification Center's reverse-geocoding cache mapping a rounded lat/lon cell to a country name (PlaceName.PrefsCache.country, beside weather_place_cache). A derived cache that is refilled on demand, so it does not migrate. |
 | `weather_last_fix` | prefs | device | no | SuperApp Weather badge: the last location fix (lat/lon/accuracy/time/source) and the last forecast body kept for the offline card; a cache that is re-derived on the new phone, never migrated (#1108). |
 | `weather_place_cache` | prefs | device | no | Cloud SuperApp Notification Center's reverse-geocoding cache mapping a rounded lat/lon cell to a place name (PlaceName.PrefsCache). A derived cache that is refilled on demand, so it does not migrate. |
 | `wireguard_prefs` | prefs | config (keys: if_privkey→secret, relay_key→secret) | yes | WireGuard tunnel config: name, address, DNS, port, MTU, peers_json, provider, tunnel_enabled, and the mesh fallback ladder's transport_mode / transport_plan (the path the last connect chose, no key in it); the private key and the TLS-443 relay key are credentials. |
@@ -518,7 +519,7 @@ Coverage: 4 covered, 0 gaps.
 
 ## cloud-c3 — `com.diegonmarcos.cloudc3`
 
-Module `ac_cloud-c3`; libs: lib-ai, lib-analytics, lib-bottomnav, lib-core, lib-crash, lib-decisions-link, lib-devtools, lib-fleet-data-client, lib-fleet-endpoints, lib-fleet-endpoints-android, lib-fleet-notify, lib-fleetconfig-model, lib-fleetconfigs-agents, lib-fleetconfigs-logcat, lib-fleetconfigs-xray, lib-health-core-rs, lib-model-catalogue, lib-ops, lib-perms, lib-theme-background, lib-ui-icons, lib-ui-kit, lib-ui-nav-bars, lib-updater.
+Module `ac_cloud-c3`; libs: lib-ai, lib-analytics, lib-bottomnav, lib-core, lib-crash, lib-decisions-link, lib-devtools, lib-fleet-data-client, lib-fleet-endpoints, lib-fleet-endpoints-android, lib-fleet-notify, lib-fleetconfig-model, lib-fleetconfigs-agents, lib-fleetconfigs-logcat, lib-fleetconfigs-xray, lib-health-core-rs, lib-json-canvas, lib-model-catalogue, lib-ops, lib-perms, lib-theme-background, lib-ui-icons, lib-ui-kit, lib-ui-nav-bars, lib-updater, lib-web-core.
 
 | store | kind | class | migrates | doc |
 |---|---|---|---|---|
@@ -548,6 +549,7 @@ Module `ac_cloud-c3`; libs: lib-ai, lib-analytics, lib-bottomnav, lib-core, lib-
 | `perm_ask_tracker` | prefs | device | no | Set of permissions already asked on this install; permission-asked tracker. #1274 libs:perms PermAskLog shares it with the app's PermAskTracker (one record of what was asked). |
 | `safe_encrypted_prefs_reset` | prefs | device | no | #1106 which encrypted prefs files SafeEncryptedPrefs had to reset (a Keystore master key that no longer matches the file, after a shared-uid migration or a restored backup), so the app can tell the user to sign in again until they acknowledge it. Describes this phone's Keystore, never configuration. |
 | `silent_readiness` | prefs | device | no | #1675 Whether this phone can update fleet apps silently (installer of record, target SDK) and the per-app will-prompt reason last computed: device state, never a setting. |
+| `site_mirror` | prefs | config | yes | #1523 Offline site mirror: the user's pinned-site list (the declared pins until the user changes it); a user setting that follows the user to a new phone, while the cached pages themselves are device-local. |
 | `stack_filters` | prefs | config (keys: */read_keys→device, */seen_at→device) | yes | Chosen filter option per stack page ('<page>/<filterId>'); dynamic keys '<page>/seen_at' and the reads string-set are device state (cannot be keyed statically). |
 | `store_notify` | prefs | config | yes | Cloud Store > Configs > Notifications: which Store messages (update available, install done, failures) are posted on which channel (system notification, in-app feed); the owner's switches, everything on until turned off, so it moves with the phone. |
 | `updater_advisory` | prefs | device | no | Update advisory feed, snooze/shown/fail state per app. |
@@ -559,7 +561,7 @@ Module `ac_cloud-c3`; libs: lib-ai, lib-analytics, lib-bottomnav, lib-core, lib-
 |---|---|---|
 | `filesDir/xray-perf.tsv` | device | #1728 X-Ray App > Performance: the bounded ring buffer of recorded operation runs (wall, thread CPU, items, bytes, GC), persisted so a report survives the process; timings only, never migrated. |
 
-Coverage: 14 covered, 0 gaps.
+Coverage: 15 covered, 0 gaps.
 
 ## cloud-calc — `com.diegonmarcos.cloudcalc`
 
@@ -947,6 +949,7 @@ Module `ac_cloud-mail`; libs: lib-bottomnav, lib-core, lib-crash, lib-databacken
 | `list_view` | prefs | config | yes | Mail list view choices per account and folder (key account\|folder): group mode (subject, sender, none), rank (newest, sender, subject) and the combinable filters (starred, unread, attachments, codes), stored as group;rank;FILTERS. Unset means the global conversation-view and sort settings apply. |
 | `location_use_ledger` | prefs | device | no | #1666 libs:perms LocationUse: the last location-class access per call site (API, trigger, time), listed by X-Ray App's Location use section. A record of this install's own accesses; a new phone starts empty, so it never migrates. |
 | `mail_core_projection` | prefs | device | no | #1837 the Rust mail core's projection cursors: per (account, mailbox) the core store's seq and last id the app's Inbox list rows were brought to. Device state: a new phone re-syncs the core store (filesDir/mail-core/mail.db) from the server and re-feeds the list from the start. |
+| `mail_db_health` | prefs | device | no | #2064 the mail database's health record: the journal mode and synchronous level read back at open, the last quick_check, a salvage armed by a failed check, and the weekly integrity check's report line (counts only, no message data). Device state: a new phone checks its own database. |
 | `mail_notifications` | prefs | config | yes | Mail new-message notification actions: remind_delay_minutes (default 60) is how long the Remind button waits before re-posting the notification. |
 | `mail_signatures` | provider | config | GAP | Mail signatures, one per sending identity (named, HTML source plus derived plain text, and which one is the default), keyed by the identity's ADDRESS because account ids are minted per install. Not a file of its own: a view onto the identities in the accounts blob (sterna_account) that composing reads, served by Mail's registered SetupStores handler (SignaturesSetupHandler) so Cloud Account's bundle export captures them and its import hands them back. The key * addresses every identity (a bare .html file imported on Cloud Account's Connections page). |
 | `mail_tasks` | prefs | content | no | Mail's Assigned tasks (a task attached to a mail: deadline, target date, notes, links, location, priority, status, people, the mail's account/id and mid: link), as CalTodo JSON. Each is mirrored into the cal engine's task store, which Cloud Tasks shows under Tasks. |
@@ -1037,6 +1040,7 @@ Module `ac_cloud-me`; libs: lib-account-ui, lib-analytics, lib-autofill, lib-bot
 | `autofill_sot` | prefs | config (keys: next_id→device) | yes | The non-secret autofill Source of Truth Cloud Account owns (a0_docs/eng-specs/autofill-3-tier.md): profiles_json (names, emails, phones, postal addresses), rules_json (per-site form mapping rules), snippets_json (keyboard snippets), next_id. Served to Cloud Browser and Cloud Keyboard by AutofillSotProvider behind AUTOFILL_PROFILE_READ/WRITE. Never a password, code or card: there is no column for one. |
 | `buro_user` | prefs | config | yes | Cloud Me > Buro user data, one JSON string under 'data' (collections of typed records): personal due-diligence items, assets, services, liabilities and taxes, budget lines, accounts and cashflow entries. Your own entries, so they move with the phone; the reports (budget vs cashflow, accounts vs cashflow) are derived from them and never stored. |
 | `cloud_analytics` | prefs | config (keys: visitor_id→device) | yes | Analytics consent is a user choice; visitor_id is a per-install identity. |
+| `data_pages` | prefs | device | no | #2058 Cloud Me's Data bar page (DataPage.kt DataRead): the Cloud Drive folder chosen in the system picker (drive_tree, a document-tree URI whose read grant is persisted for this install only), so it does not migrate; a new phone picks the folder again. |
 | `dev_control` | prefs | config (keys: token→device) | yes | Dev-control server enable and port; token is a credential. |
 | `dev_verifier` | prefs | device | no | libs:perms DevVerifier: the last reading of the developer-options / debugging state on THIS phone (state, until, short detail, when read). A device observation, meaningless on another phone. |
 | `experiences_user` | prefs | config | yes | Cloud Me > Achieves > Experiences user data, one JSON string under 'data': your own done and to-do experiences (accepted suggestions, edits, additions). Moves with the phone and the backup. |
