@@ -156,6 +156,14 @@ private const val PAGE_SIZE = 50
 
 /** #2064 step 8: queued bodies and attachments brought per pending-ops run, and the attempts before one is dropped. */
 private const val FETCH_QUEUE_BATCH = 50
+/** #2077 the core pass of one check for new mail is bounded: it is a delta, and a first walk continues in the worker. */
+private const val CHECK_BUDGET_MS = 8_000L
+
+/** #2075: newest inbox messages without a body queued (persisted `fetch_queue`) per list sync chunk: the queue stays bounded. */
+internal const val LISTED_BODY_QUEUE_MAX = 200
+
+/** #2075: raw bodies fetched per folder pass outside the Inbox (newest first, by the offline window). */
+internal const val OTHER_FOLDER_PREFETCH_MAX = 200
 private const val FETCH_QUEUE_MAX_ATTEMPTS = 20
 
 /** Messages per header page of the background full sync's backfill (#1768). */
@@ -1268,12 +1276,13 @@ class MailRepository(
                 client, session, accountId, auth, localAccountId, budgetMs, coalesceMs = RustMailEngine.COALESCE_MS,
                 plan = corePassPlan(session, localAccountId, interactive = true),
             )
+            seedMailboxesFromStore(localAccountId) // #2076 the core stored the folders: Room gets them even if the rest of the refresh never ends
             // Any mailbox (not only the Inbox): the filing rule ([FolderFiling]) keeps a message in two mailboxes in one place.
-            val p = core.projectMailbox(
+            val p = projectLock.withLock { core.projectMailbox(
                 localAccountId, mailboxId, emailDao,
                 isProtected = protectionOf(localAccountId),
                 beforeWrite = { checkAccountStillConfigured(localAccountId, accountStore.accounts().map { it.id }) },
-            )
+            ) }
             runCatching { emailDao.deleteAllOrphanMemberships() } // #1837: no membership outlives its message
             if (p.upserted.isNotEmpty()) onSyncChunkLanded(localAccountId, mailboxId)
             CoreMailboxPass(MailboxSync(fetchedIds = p.upserted, departedIds = p.removed), p.complete)
@@ -1353,6 +1362,10 @@ class MailRepository(
         val accountId = jmapAccountIdFor(credentials, session)
         val mailboxes = client.getMailboxes(session, accountId, auth)
         val inbox = mailboxes.firstOrNull { it.role == "inbox" } ?: return null
+        // #2076 the folder list is stored the moment it is known, before the long pass: a slow link that never finishes the pass
+        // used to leave Room without a folder, and the drawer empty although the store held every message.
+        checkAccountStillConfigured(credentials.id, accountStore.accounts().map { it.id })
+        mailboxDao.replaceAll(credentials.id, mailboxes.map { it.toEntity(credentials.id) })
         val report = core.sync(
             client, session, accountId, auth, credentials.id, budgetMs,
             plan = corePassPlan(session, credentials.id, interactive = false),
@@ -1361,11 +1374,11 @@ class MailRepository(
         var added = 0
         var removed = 0
         for (box in listOf(inbox) + mailboxes.filter { it.id != inbox.id }) {
-            val p = core.projectMailbox(
+            val p = projectLock.withLock { core.projectMailbox(
                 credentials.id, box.id, emailDao,
                 isProtected = protectionOf(credentials.id),
                 beforeWrite = { checkAccountStillConfigured(credentials.id, accountStore.accounts().map { it.id }) },
-            )
+            ) }
             if (p.upserted.isNotEmpty()) onSyncChunkLanded(credentials.id, box.id)
             added += p.upserted.size
             removed += p.removed.size
@@ -1768,6 +1781,28 @@ class MailRepository(
     }
 
     /**
+     * #2076 the drawer's folder list from the offline store, no network: when Room holds no folder of [accountId], the rows are
+     * rebuilt from the Rust core's store (names and roles, [RustMailEngine.counts]) and, for any mailbox id the cached emails
+     * name that the core does not know, from those ids ([FolderListFallback]). Written by upsert and only into an empty list, so
+     * a real server list is never overwritten or purged; the next sync's list replaces these rows.
+     */
+    suspend fun seedMailboxesFromStore(accountId: String) {
+        try {
+            if (mailboxDao.idsForAccount(accountId).isNotEmpty()) return
+            if (accountStore.account(accountId) == null) return // #121: no folder rows for an id no account owns
+            val core = mailCore?.takeIf { it.unavailableReason() == null }?.let { runCatching { it.counts(accountId) }.getOrNull() }.orEmpty()
+            val rows = FolderListFallback.rows(accountId, core, emailDao.distinctMailboxIds(accountId))
+            if (rows.isEmpty()) return
+            if (mailboxDao.idsForAccount(accountId).isNotEmpty()) return // a real list landed meanwhile
+            mailboxDao.upsertAll(rows)
+        } catch (c: CancellationException) {
+            throw c
+        } catch (t: Throwable) {
+            android.util.Log.w("MailCore", "folder list from the store, $accountId: ${t.message}")
+        }
+    }
+
+    /**
      * Cached mailboxes of [accountId], updated reactively. JMAP folders carry a live local
      */
     fun observeMailboxes(accountId: String): Flow<List<Mailbox>> =
@@ -1800,6 +1835,9 @@ class MailRepository(
                 unread[row.id]?.let { mailbox.copy(unreadForList = it) } ?: mailbox
             }
         }
+            // #2076 offline-first: a Room folder list that is empty while the offline store knows the folders is filled from the
+            // store before the first emission, with zero network.
+            .onStart { seedMailboxesFromStore(accountId) }
 
     /**
      * Paged list of cached emails for [scopes] — the unified inbox's (account id, inbox id) pairs. PAIRS, not
@@ -3349,6 +3387,12 @@ class MailRepository(
         armPendingOps(accountId)
     }
 
+    /** #2075: the queue row of one listed message's body. */
+    internal fun listedBodyRow(accountId: String, emailId: String, createdMs: Long) = app.sterna.core.data.db.FetchQueueEntity(
+        accountId, emailId, partKey = "", kind = app.sterna.core.data.db.FetchQueueEntity.KIND_BODY,
+        blobId = null, partId = null, name = null, type = null, size = 0, createdMs = createdMs, attempts = 0, lastError = null,
+    )
+
     /** An attachment tapped with no link: queued, downloaded by the pending-ops job into the file the next open reads first. */
     suspend fun queueAttachmentFetch(accountId: String, emailId: String, part: EmailBodyPart): Boolean {
         val dao = localReads ?: return false
@@ -3380,20 +3424,27 @@ class MailRepository(
         var done = 0
         val rows = withContext(Dispatchers.IO) { dao.queuedFetches(FETCH_QUEUE_BATCH) }.filter { it.accountId == credentials.id }
         for (row in rows) {
+            if (monitor.paused) break // #2077 the Pause button: the queue keeps its rows, nothing is dropped
+            currentFetchKey = LocalStoreStatus.queueKey(row.accountId, row.emailId, row.partKey)
+            monitor.downloadStarted(row.name ?: row.kind.lowercase(), row.size)
             try {
+                var bytes = row.size
                 when (row.kind) {
                     app.sterna.core.data.db.FetchQueueEntity.KIND_BODY ->
-                        openMessage(credentials, row.emailId, markRead = false, lazyInlineImages = true)
+                        bytes = openMessage(credentials, row.emailId, markRead = false, lazyInlineImages = true).email.bodyValues.values.sumOf { it.value.length.toLong() }.takeIf { it > 0 } ?: bytes
                     else -> storeQueuedAttachment(
                         credentials, row.emailId,
                         EmailBodyPart(partId = row.partId, blobId = row.blobId, size = row.size, type = row.type, name = row.name),
                     )
                 }
                 withContext(Dispatchers.IO) { dao.fetched(row.accountId, row.emailId, row.partKey) }
+                monitor.downloadFinished(bytes)
                 done++
             } catch (c: CancellationException) {
                 throw c
             } catch (t: Throwable) {
+                monitor.downloadFinished(0)
+                monitor.error("download ${row.kind.lowercase()} ${row.emailId}", t.message ?: t.javaClass.simpleName)
                 val gone = t is MessageUnavailableException
                 withContext(Dispatchers.IO) {
                     if (gone || row.attempts + 1 >= FETCH_QUEUE_MAX_ATTEMPTS) dao.fetched(row.accountId, row.emailId, row.partKey)
@@ -3402,6 +3453,8 @@ class MailRepository(
                 if (t is java.io.IOException) break // the link went again: the rest waits for the next run
             }
         }
+        currentFetchKey = null
+        monitor.fetchPassFinished()
         if (done > 0) android.util.Log.i("MailFetchQueue", "${credentials.id}: brought $done queued item(s)")
         return done
     }
@@ -3698,6 +3751,8 @@ class MailRepository(
                     prefetchAgain.remove(key)
                     try {
                         prefetchFolderBodies(credentials, mailboxId)
+                        enqueueListedBodies(credentials, mailboxId)
+                        prefetchOtherFolderBodies(credentials, mailboxId)
                     } catch (c: CancellationException) {
                         throw c
                     } catch (_: Throwable) {
@@ -3735,6 +3790,36 @@ class MailRepository(
         )
         if (result.batches > 0) evictBodies(credentials.id)
     }
+
+    /**
+     * #2075: every Inbox message the list holds without a body is QUEUED (persisted `fetch_queue`, newest first by
+     * `createdMs`, [LISTED_BODY_QUEUE_MAX] per pass): a process death or a lost link resumes from the table, and the
+     * pending-ops job drains it. Inbox only: the drain opens messages (key import), the same rule as [prefetchFolderBodies].
+     */
+    private suspend fun enqueueListedBodies(credentials: AccountCredentials, mailboxId: String) {
+        val dao = localReads ?: return
+        if (mailboxDao.roleForId(credentials.id, mailboxId) != "inbox") return
+        val ids = emailDao.newestWithoutBody(
+            credentials.id, mailboxId, offlineWindow.cutoffMillis(System.currentTimeMillis()) ?: Long.MIN_VALUE, LISTED_BODY_QUEUE_MAX,
+        )
+        val now = System.currentTimeMillis()
+        withContext(Dispatchers.IO) {
+            ids.forEachIndexed { i, id -> dao.enqueueFetch(listedBodyRow(credentials.id, id, now + i)) }
+        }
+    }
+
+    /** #2075: a folder other than the Inbox: its newest bodies stored RAW (no key import), like the neighbours' path. */
+    private suspend fun prefetchOtherFolderBodies(credentials: AccountCredentials, mailboxId: String) {
+        if (credentials.protocol == MailProtocol.IMAP) return
+        if (mailboxDao.roleForId(credentials.id, mailboxId) == "inbox") return
+        val port = bodyPrefetchPort(credentials, mailboxId, raw = true)
+        val ids = port.missingNewest(OTHER_FOLDER_PREFETCH_MAX)
+        if (ids.isEmpty()) return
+        prefetcherFor(port, raw = true).run(PrefetchTrigger.LIST_SYNC, ids)
+    }
+
+    /** #2075: how many fetches wait in the persisted queue (the visible queue state). */
+    fun fetchQueueDepth(): Flow<Int> = localReads?.observeQueueDepth() ?: kotlinx.coroutines.flow.flowOf(0)
 
     /** The reader opened [emailId] (#1763): fetch the bodies of the messages just before and after it in its
      *  folder, so swiping to them opens from disk. Fire-and-forget, throttled, JMAP only. #1869: every folder, not
@@ -7386,6 +7471,167 @@ class MailRepository(
         }
         for ((mailboxId, uids) in byFolder) runCatching { imap.prefetchSources(credentials, mailboxId, uids) }
         return byFolder
+    }
+
+    // ── #2077 local-database-first: the screens read the phone's stores; downloads and the 1 s check run in the background ──
+
+    /** What the sync work reports and the Sync page / the list's status strip read ([SyncMonitorHub]). */
+    val monitor = SyncMonitorHub()
+
+    /** The phone's database files for the Sync page (name to file). Set by the app layer; empty in tests. */
+    var localDbFiles: () -> List<Pair<String, java.io.File>> = { emptyList() }
+
+    /** The projections into Room run one at a time: the sync paths, the 1 s local refresh and the expansion share the rows. */
+    private val projectLock = kotlinx.coroutines.sync.Mutex()
+
+    @Volatile private var currentFetchKey: String? = null
+
+    /**
+     * The LOCAL view refresh, no network: the Rust core's store brought into the list rows of [mailboxIds] of [accountId]
+     * ([RustMailEngine.projectMailbox] reads only the store and Room). Runs under [NoNetwork], so a server call reached from here
+     * throws at once. Answers how many rows were written or removed; the observed queries redraw by themselves.
+     */
+    suspend fun projectLocal(accountId: String, mailboxIds: Collection<String>): Int {
+        val core = mailCore?.takeIf { it.unavailableReason() == null } ?: return 0
+        if (accountStore.account(accountId) == null) return 0
+        return try {
+            withContext(Dispatchers.IO + NoNetwork) {
+                var n = 0
+                for (id in mailboxIds.distinct().filter { it.isNotBlank() }) {
+                    val p = projectLock.withLock {
+                        core.projectMailbox(
+                            accountId, id, emailDao,
+                            isProtected = protectionOf(accountId),
+                            beforeWrite = { checkAccountStillConfigured(accountId, accountStore.accounts().map { it.id }) },
+                        )
+                    }
+                    n += p.upserted.size + p.removed.size
+                }
+                n
+            }
+        } catch (c: CancellationException) {
+            throw c
+        } catch (t: Throwable) {
+            android.util.Log.w("MailCore", "local projection $accountId: ${t.message}")
+            0
+        }
+    }
+
+    /** Every folder of [accountId] brought from the store (the Sync page's "Start fetch" and the list's first local read). */
+    suspend fun projectLocalAll(accountId: String): Int {
+        seedMailboxesFromStore(accountId)
+        return projectLocal(accountId, mailboxDao.idsForAccount(accountId))
+    }
+
+    /**
+     * The whole check for new mail ([OneSecondChecker]): per account, JMAP through the core's delta pass (one round trip) and the
+     * store brought into Room, IMAP through the Inbox refresh. A pass that already holds the account counts as the check (Busy).
+     */
+    suspend fun checkNewMail(accounts: List<AccountCredentials>): CheckOutcome {
+        if (accounts.isEmpty()) return CheckOutcome.Ok(0)
+        if (!isOnline()) return CheckOutcome.Offline
+        var ok = 0
+        var busy = 0
+        var failure: String? = null
+        for (c in accounts) {
+            if (!syncSerial.tryLock()) { busy++; continue }
+            try {
+                checkOne(c)
+                ok++
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                if (!isOnline()) return CheckOutcome.Offline
+                failure = failure ?: (t.message ?: t.javaClass.simpleName)
+            } finally {
+                syncSerial.unlock()
+            }
+        }
+        return when {
+            ok > 0 -> CheckOutcome.Ok(ok)
+            failure != null -> CheckOutcome.Failed(failure)
+            busy > 0 -> CheckOutcome.Busy
+            else -> CheckOutcome.Ok(0)
+        }
+    }
+
+    private suspend fun checkOne(credentials: AccountCredentials) {
+        if (credentials.protocol == MailProtocol.IMAP) {
+            refreshImap(credentials, null, 50, null)
+            return
+        }
+        val core = mailCore?.takeIf { it.unavailableReason() == null }
+        if (core == null) {
+            refresh(credentials)
+            return
+        }
+        val ctx = connect(credentials)
+        val held = runCatching { core.storedAccounts().contains(credentials.id) }.getOrDefault(false)
+        val base = corePassPlan(ctx.session, credentials.id, interactive = true)
+        val plan = if (held) base.copy(mode = SyncScheduler.MODE_DELTA) else base
+        core.sync(client, ctx.session, ctx.accountId, ctx.auth, credentials.id, CHECK_BUDGET_MS, plan = plan)
+        seedMailboxesFromStore(credentials.id)
+        for (id in mailboxDao.idsForAccount(credentials.id)) {
+            val p = projectLock.withLock {
+                core.projectMailbox(
+                    credentials.id, id, emailDao,
+                    isProtected = protectionOf(credentials.id),
+                    beforeWrite = { checkAccountStillConfigured(credentials.id, accountStore.accounts().map { it.id }) },
+                )
+            }
+            if (p.upserted.isNotEmpty()) onSyncChunkLanded(credentials.id, id)
+        }
+    }
+
+    private val queueDrain = kotlinx.coroutines.sync.Mutex()
+
+    /** Download what the persisted queue holds, one pass at a time, unless paused ([SyncMonitorHub.pause]). Never blocks the check. */
+    suspend fun drainQueueAll(accounts: List<AccountCredentials>): Int {
+        if (monitor.paused || !isOnline()) return 0
+        if (!queueDrain.tryLock()) return 0
+        try {
+            var n = 0
+            for (c in accounts) {
+                if (monitor.paused) break
+                n += drainFetchQueue(c)
+            }
+            return n
+        } finally {
+            queueDrain.unlock()
+        }
+    }
+
+    /** The "Start fetch" button: the Inbox's bodies missing on the phone queued, then one drain. */
+    suspend fun startFetch(accounts: List<AccountCredentials>): Int {
+        for (c in accounts) {
+            runCatching { mailboxDao.idForRole(c.id, "inbox")?.let { enqueueListedBodies(c, it) } }
+        }
+        return drainQueueAll(accounts)
+    }
+
+    /** The queue as the page draws it: the persisted rows plus which one is downloading now and how far it is. */
+    fun observeQueueItems(): Flow<List<QueueItemView>> {
+        val dao = localReads ?: return kotlinx.coroutines.flow.flowOf(emptyList())
+        return combine(dao.observeQueue(), monitor.state) { rows, st ->
+            monitor.queueDepth(rows.size)
+            rows.map { LocalStoreStatus.queueItem(it, st.current, currentFetchKey) }
+        }
+    }
+
+    /** The local database status of the Sync page, from the two stores on the phone only. */
+    suspend fun localDbStatus(): LocalDbStatus = withContext(Dispatchers.IO + NoNetwork) {
+        val files = localDbFiles().map { (name, f) ->
+            DbFileStatus(name, runCatching { f.length() + java.io.File(f.path + "-wal").length() }.getOrDefault(0L))
+        }
+        val core = mailCore?.takeIf { it.unavailableReason() == null }
+        val accounts = accountStore.accounts().map { a ->
+            val room = runCatching { mailboxDao.allForAccount(a.id) }.getOrDefault(emptyList())
+            val counts = core?.let { runCatching { it.counts(a.id) }.getOrNull() }.orEmpty()
+            val bodies = core?.let { runCatching { it.bodyCounts(a.id) }.getOrNull() }.orEmpty()
+            val roomCounts = if (counts.isEmpty()) room.associate { it.id to runCatching { emailDao.countForMailbox(a.id, it.id) }.getOrDefault(0) } else emptyMap()
+            LocalStoreStatus.account(a.id, a.accountName.ifBlank { a.username }, room, counts, bodies) { roomCounts[it] ?: 0 }
+        }
+        LocalDbStatus(files, accounts)
     }
 
     /** #1869 step 9: the full-sync, offline-sync and core passes run ONE at a time (both workers start on app open), so a
