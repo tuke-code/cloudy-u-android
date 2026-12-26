@@ -65,9 +65,9 @@ dependencies {
     // `api`: a consumer's screens call MaterialTheme / Text inside kit slots and subclass
     // KitComposeFragment, so these types are part of this module's surface.
     // Compose Multiplatform versions: the ones of ab_cloud-libs-shared/web/gradle/libs.versions.toml.
-    commonMainApi 'org.jetbrains.compose.runtime:runtime:1.11.1'
-    commonMainApi 'org.jetbrains.compose.ui:ui:1.11.1'
-    commonMainApi 'org.jetbrains.compose.foundation:foundation:1.11.1'
+    commonMainApi 'org.jetbrains.compose.runtime:runtime:1.9.3'
+    commonMainApi 'org.jetbrains.compose.ui:ui:1.9.3'
+    commonMainApi 'org.jetbrains.compose.foundation:foundation:1.9.3'
     commonMainApi 'org.jetbrains.compose.material3:material3:1.9.0'
 
     androidMainApi project.dependencies.platform('androidx.compose:compose-bom:2025.11.01')

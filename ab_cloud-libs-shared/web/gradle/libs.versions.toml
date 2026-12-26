@@ -1,9 +1,8 @@
 [versions]
-# Kotlin matches the Android build (Kotlin 2.3.20). Compose Multiplatform 1.11.1 is the line the
-# JetBrains compatibility table pairs with Jetpack Compose 1.11.x on Kotlin 2.3.x (the plugin
-# tracks "latest CMP works with latest Kotlin"); verified by `wasmJsBrowserDistribution`.
+# Kotlin matches the Android build (Kotlin 2.3.20). Compose Multiplatform 1.9.3 sits on Jetpack Compose 1.9.x, the line of the fleet's
+# compose-bom 2025.11.01, so a KMP lib raises Compose in no app (#2463: 1.11 did, with new lint errors); verified by `:dist-probe:wasmJsBrowserDistribution`.
 kotlin = "2.3.20"
-compose-multiplatform = "1.11.1"
+compose-multiplatform = "1.9.3"
 
 [plugins]
 kotlin-multiplatform = { id = "org.jetbrains.kotlin.multiplatform", version.ref = "kotlin" }
