@@ -65,7 +65,8 @@ import com.diegonmarcos.superapp.uikit.KitPalette
 import com.diegonmarcos.superapp.uikit.LocalKitPalette
 
 /** #2358 the pages this root draws (build.json::web.screens_on_web names them), each as the page mark the parity run reads. */
-private val PAGE_MARKS: Map<String, Modifier> = mapOf(
+private val PAGE_MARKS: Map<String, Modifier> by lazy {
+    mapOf(
     "home" to Modifier.fleetPage("home"),
     "providers" to Modifier.fleetPage("providers"),
     "machines" to Modifier.fleetPage("machines"),
@@ -75,9 +76,6 @@ private val PAGE_MARKS: Map<String, Modifier> = mapOf(
     "desktop" to Modifier.fleetPage("desktop"),
     "mobile" to Modifier.fleetPage("mobile"),
     "gadgets" to Modifier.fleetPage("gadgets"),
-    "api_ai" to Modifier.fleetPage("api_ai"),
-    "api_scraper" to Modifier.fleetPage("api_scraper"),
-    "api_endpoints" to Modifier.fleetPage("api_endpoints"),
     "domains" to Modifier.fleetPage("domains"),
     "domains_public" to Modifier.fleetPage("domains_public"),
     "rt_tls" to Modifier.fleetPage("rt_tls"),
@@ -206,7 +204,10 @@ private val PAGE_MARKS: Map<String, Modifier> = mapOf(
     "general" to Modifier.fleetPage("general"),
     "perms" to Modifier.fleetPage("perms"),
     "about" to Modifier.fleetPage("about"),
-)
+) +
+        // the API pages: their ids are declared in data/api_providers.json
+        Declarations.apiProviders.groups.associate { it.page to Modifier.fleetPage(it.page) }
+}
 
 /**
  * #2358 web.entry: one declared page of build.json::ui drawn by the APK's own shared screens (partial mode #2351: the generated host draws the
