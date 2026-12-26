@@ -60,10 +60,6 @@ on:
       - "ab_cloud-libs-shared/libs/updater/**"
       - "ab_cloud-libs-shared/libs/web-core/**"
       - "ac_cloud-mail/**"
-      - "1_cicd/src/cicd/_ship-wasm.yml"  # wasm-managed
-      - "1_cicd/src/data/version-floor.json"  # wasm-managed
-      - "1_cicd/src/scripts/cloud-android-web-root.py"  # wasm-managed
-      - "ab_cloud-libs-shared/web/**"  # wasm-managed
       - "!ab_cloud-libs-shared/libs/**/*.md"
       - "ab_cloud-libs-shared/libs/bottomnav/**/assets/**"
       - "ab_cloud-libs-shared/libs/bottomnav/**/res/**"
@@ -522,16 +518,3 @@ jobs:
       app: cloud-mail
       artifact_prefix: cloud-comms-mail-
       api_levels: "[34]"
-  # ── WASM-MANAGED: injected by cloud-android-wasm-inject.py from ac_cloud-mail/build.json::web (#2216); edit that, never this block ──
-  # The Kotlin/Wasm of the same commit, compiled from the app's own source; it publishes only when its parity job is green and never holds the APK back.
-  wasm:
-    name: "Kotlin/Wasm of the same commit (cloud-mail)"
-    uses: ./.github/workflows/_ship-wasm.yml
-    with:
-      app_dir: ac_cloud-mail
-      app_name: cloud-mail
-      asset: Cloud-Mail.wasm.zip
-      portal_slug: cloud-mail
-      size_budget_mb: 20
-    secrets: inherit
-  # ── end WASM-MANAGED ──

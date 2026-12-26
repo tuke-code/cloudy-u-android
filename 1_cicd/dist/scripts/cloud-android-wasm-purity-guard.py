@@ -11,33 +11,27 @@ so one file serves both targets -- which only works while it names nothing Andro
 Every input is 1_cicd/src/data/wasm-migration.json (forbidden patterns, baselines). Checks:
   W1  no forbidden reference in any commonMain source or web-root source (comments and string
       literals are not code: a KDoc that says `android.util.Log` is fine)
-      #2216 S3 (T2 moves unchanged): in a LIB's src/commonMain three names are what every wasm root provides, so they are not forbidden there:
-        - `import X` of a name the android-shim declares (wasm-migration.json::shim_allowed, its cap; any other android.* / java.* / org.json
-          name, and every fully qualified use, stays forbidden: a device API goes behind a platform twin)
-        - `R.<type>` when the lib has src/main/res (the generated root, and fleet-ui's libgen, write that lib's R from it)
-        - `BuildConfig` when the file imports the lib's OWN <namespace>.BuildConfig and every buildConfigField of the lib's gradle is derived by
-          ab_cloud-libs-shared/web/web-root/buildconfig.json (the generator writes the lib's BuildConfig from the same inputs)
+      In a LIB's src/commonMain three debts of the deleted web bridge (#2463) stay allowed, each capped so it only shrinks:
+        - `import X` of a name in wasm-migration.json::shim_allowed (any other android.* / java.* / org.json name, and every fully qualified
+          use, stays forbidden: a device API goes behind a platform twin)
+        - `R.<type>` when the lib has src/main/res
+        - `BuildConfig` when the file imports the own BuildConfig of a lib in BUILDCONFIG_DEBT
   W2  RATCHET: the non-blank Kotlin lines under each lib's src/commonMain, in total and per lib,
       equal the baseline. Fewer = code moved back to Android only (a regression); more = progress
       that must be written into the baseline in the same commit, so it cannot slide back.
       A lib with commonMain and no entry has an implicit baseline of 0.
-  W3  a lib with src/commonMain is compiled by the web root: named in
-      ab_cloud-libs-shared/web/web.json::libs (and every web.libs entry has a commonMain), or (#2216) compiled by every
-      generated web root (1_cicd/src/scripts/cloud-android-web-root.py ALWAYS: libs:platform), by a shared app's module map, or (#2367) by the
-      wasm foundation root's ai-libs module
-#2216: the android-shim (ab_cloud-libs-shared/web/android-shim) DEFINES the browser side of android.* / org.json / java.* names, and the
-web-root fixture (ab_cloud-libs-shared/web/web-root/fixture) is app source that names them, so W1 does not read either (their cap is
-wasm-migration.json::shim_allowed, cloud-android-web-parity-guard.py S1).
+  W3  where a shared web root is declared (ab_cloud-libs-shared/web/web.json), a lib with src/commonMain is named in its libs or compiled by the
+      wasm foundation's ai-libs module (and every entry has a commonMain). No web root declared is a clean state (#2463).
   W4  the lib's Android build.gradle adds src/commonMain/kotlin to its main source set (otherwise
       the Android build silently stops compiling the file)
 
 #2216 step 6: an APP whose web build compiles part of its own sources (wasm-migration.json::baseline.apps) is held the same way over
 <app>/app/src/commonMain: W1 with no allowance (no shim, no R, no BuildConfig; #2361 the package of the app's own namespace and libs:platform
-pass), W2 its own only-goes-up line count, W3 its web build compiles the directory or (#2361) build.json::web.shared has the generated root do it, W4 app/build.gradle adds it to the APK's sources, W5 the web build names no file of app/src/main. It succeeds the hand-kept list of data/web_shared.json.
+pass), W2 its own only-goes-up line count, W3 a web root it declares compiles the directory, W4 app/build.gradle adds it to the APK's sources, W5 the web build names no file of app/src/main. It succeeds the hand-kept list of data/web_shared.json.
 
 #2350: an app's plain-JVM MODULE that holds shared logic (wasm-migration.json::baseline.modules, "<app>/<module>") is held the same way over its
 src/commonMain: W1 (the forbidden patterns, java.* and Math. too; only a shim_allowed import passes), W2 its own only-goes-up line count, W3 the
-app's build.json::modules declares it (what a generated web root compiles), W4 its build.gradle adds the directory.
+app's build.json::modules declares it , W4 its build.gradle adds the directory.
 
 USAGE  cloud-android-wasm-purity-guard.py [ROOT]      (default: the repository root)
 EXIT   0 pure and ratcheted - 1 failure(s)
@@ -89,13 +83,6 @@ def app_forbidden(namespace):
         r"|androidx\.compose\.ui\.res|\bjava\.[a-z]|\bjavax\.[a-z]|\.java\b|\bMath\.|\bBuildConfig\b|\bR\.(?:string|drawable|id|color|raw|plurals|array)\b|\bContext\b|\bLog\.|\bSystem\.|\.format\(|\bLocale\b|@Volatile|\bVolatile\b|@JvmStatic|@JvmField|@JvmOverloads|@Throws", re.M)
 
 
-def web_shared(root, app):
-    """#2361 build.json::web.shared: the generated web root compiles <app>/app/src/commonMain itself, there is no <app>/web to name it."""
-    p = os.path.join(root, app, "build.json")
-    web = json.load(open(p)).get("web") if os.path.isfile(p) else None
-    return isinstance(web, dict) and web.get("kind") == "wasm" and web.get("shared") is True
-
-
 # The ONLY lines APP_FORBIDDEN may pass (Fable-delegated approval, not the owner's own). wasm-migration.json::app_exempt names the ones still in use
 # with why; an entry outside this set is red, and so is one that no longer matches: the list only ever shrinks.
 APP_EXEMPT = {
@@ -104,10 +91,9 @@ APP_EXEMPT = {
     # REAL DEBT, ticket #2267: compiles on wasm only through the android-shim Resources.kt and takes an Int iconRes
     ("ac_cloud-c3/app/src/commonMain/kotlin/com/diegonmarcos/cloudc3/cloud/IndexTiles.kt", "import androidx.compose.ui.res.painterResource"),
 }
-W1_EXEMPT = ("ab_cloud-libs-shared/web/android-shim", "ab_cloud-libs-shared/web/web-root")
-BUILDCONFIG_CATALOGUE = "ab_cloud-libs-shared/web/web-root/buildconfig.json"
+# #2463 the libs whose commonMain still imports their OWN BuildConfig (a generated AppConfig replaces it in their Kotlin Multiplatform module); only shrinks
+BUILDCONFIG_DEBT = {"ui-nav-bars"}
 NAMESPACE = re.compile(r"""^\s*namespace\s*(?:=\s*)?['"]([\w.]+)['"]""", re.M)
-BC_FIELD = re.compile(r"""buildConfigField\s*\(?\s*['"]\w+['"]\s*,\s*['"](\w+)['"]""")
 
 
 def lib_allowances(root, lib, shim):
@@ -117,28 +103,8 @@ def lib_allowances(root, lib, shim):
     text = open(g, encoding="utf-8").read() if os.path.isfile(g) else ""
     text_nc = re.sub(r"(?m)^\s*//.*$", "", text)
     ns = NAMESPACE.search(text_nc)
-    bc = None
-    if ns:
-        cat = {}
-        cp = os.path.join(root, BUILDCONFIG_CATALOGUE)
-        if os.path.isfile(cp):
-            cat = json.load(open(cp)).get("fields") or {}
-        if all(f in cat for f in BC_FIELD.findall(text_nc)):
-            bc = ns.group(1) + ".BuildConfig"
+    bc = ns.group(1) + ".BuildConfig" if ns and lib in BUILDCONFIG_DEBT else None
     return shim, os.path.isdir(os.path.join(d, "src/main/res")), bc
-
-
-def generated_root_libs(root):
-    """#2216 the libs a generated web root compiles without web.json: ALWAYS (libs:platform) and every module of a shared app's map."""
-    import importlib.util
-    spec = importlib.util.spec_from_file_location("web_root", os.path.join(root, "1_cicd/src/scripts/cloud-android-web-root.py"))
-    if spec is None or not os.path.isfile(spec.origin):
-        return set()
-    m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
-    out = {os.path.basename(d) for d in m.ALWAYS}
-    for app in m.shared_apps(root):
-        out |= {os.path.basename(d) for _, d in m.module_dirs(root, app) if d.startswith(LIBS + "/")}
-    return out
 
 
 def foundation_libs(root):
@@ -192,8 +158,6 @@ def main(root):
     for label, base in roots:
         allow = lib_allowances(root, lib_of[label], shim) if label in lib_of else None
         for f in kotlin_files(base):
-            if os.path.relpath(f, root).startswith(W1_EXEMPT):
-                continue
             body = code(open(f, encoding="utf-8", errors="replace").read())
             own_bc = bool(allow and allow[2] and re.search(r"^import %s$" % re.escape(allow[2]), body, re.M))
             for n, line in enumerate(body.split("\n"), 1):
@@ -247,8 +211,8 @@ def main(root):
             fail("W4", "%s/app/build.gradle does not add src/commonMain/kotlin to android.sourceSets.main.kotlin.srcDirs" % app)
         w = os.path.join(root, app, "web/build.gradle.kts")
         web_gradle = open(w, encoding="utf-8").read() if os.path.isfile(w) else ""
-        if not web_shared(root, app) and '"../app/src/commonMain/kotlin"' not in web_gradle:
-            fail("W3", "%s/web/build.gradle.kts does not compile ../app/src/commonMain/kotlin and build.json::web.shared is not true -- the wasm build would never compile it" % app)
+        if os.path.isfile(w) and '"../app/src/commonMain/kotlin"' not in web_gradle:   # #2463 no web root declared is a clean state
+            fail("W3", "%s/web/build.gradle.kts does not compile ../app/src/commonMain/kotlin -- the wasm build would never compile it" % app)
         # W5 (the deleted guard's H4): the web build takes the app's Kotlin from commonMain only, never a file of src/main
         main_src = os.path.join(root, app, "app/src/main/java")
         for f in kotlin_files(main_src):
@@ -286,7 +250,7 @@ def main(root):
             fail("W2", "%s: %d module commonMain lines, baseline %d -- raise baseline.modules.%s to %d in %s (progress is written down in the commit that makes it)" % (mod, n, want, mod, n, DATA))
         app, name = mod.split("/", 1)
         bj = os.path.join(root, app, "build.json")
-        # a module's directory is its `dir`, or its Gradle path (cloud-android-web-root.py::module_dirs): Cloud Search's :search-core is core/
+        # a module's directory is its `dir`, or its Gradle path (as Gradle reads build.json::modules): Cloud Search's :search-core is core/
         dirs = [(s or {}).get("dir") or k.replace(":", "/") for k, s in ((json.load(open(bj)).get("modules") or {}) if os.path.isfile(bj) else {}).items() if not k.startswith("_")]
         if name not in dirs:
             fail("W3", "%s is not in %s/build.json::modules -- the wasm build would never compile it" % (mod, app))
@@ -304,14 +268,16 @@ def main(root):
                 if jvm_only.search(line) or any(rx.search(line) for _, rx in forbidden):
                     fail("W1", "%s:%d is not wasm-pure: %s" % (os.path.relpath(f, root), i, line.strip()[:50]))
 
-    web = json.load(open(os.path.join(root, SHARED_BUILD))).get("libs") or []
-    generated = generated_root_libs(root) | foundation_libs(root)
-    for lib in sorted(scan):
-        if lib not in web and lib not in generated:
-            fail("W3", "%s has src/commonMain but is not in %s::libs -- the wasm build would never compile it" % (lib, SHARED_BUILD))
-    for lib in web:
-        if lib not in scan:
-            fail("W3", "%s::libs names %s, which has no src/commonMain" % (SHARED_BUILD, lib))
+    # #2463 W3 for libs holds where a shared web root is declared (web.json); without one there is no web build for a lib to be missing from
+    if os.path.isfile(os.path.join(root, SHARED_BUILD)):
+        web = json.load(open(os.path.join(root, SHARED_BUILD))).get("libs") or []
+        compiled = foundation_libs(root)
+        for lib in sorted(scan):
+            if lib not in web and lib not in compiled:
+                fail("W3", "%s has src/commonMain but is not in %s::libs -- the wasm build would never compile it" % (lib, SHARED_BUILD))
+        for lib in web:
+            if lib not in scan:
+                fail("W3", "%s::libs names %s, which has no src/commonMain" % (SHARED_BUILD, lib))
 
     for lib in sorted(scan):
         g = os.path.join(libs_dir, lib, "build.gradle")

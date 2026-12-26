@@ -315,7 +315,7 @@
         "*/build.json",
         "**/android-shim/**",
         "1_cicd/src/scripts/cloud-android-web-bridge-guard.py",
-        "1_cicd/src/scripts/cloud-android-web-root.py",
+        "**/cloud-android-web-root.py",
         "1_cicd/src/scripts/test/web-bridge-guard.test.sh",
         "*/web/**",
         "1_cicd/src/data/app-families.json",
