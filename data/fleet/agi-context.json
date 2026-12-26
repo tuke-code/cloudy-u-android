@@ -64,7 +64,7 @@
     "mcps": 1
    },
    "source": "0_claude-sot/cloud-marketplace/c3-infra",
-   "last_deploy": "2026-12-26T05:51:58Z"
+   "last_deploy": "2026-12-26T11:24:35Z"
   },
   {
    "name": "c3-infra",
@@ -79,7 +79,7 @@
     "mcps": 0
    },
    "source": "0_claude-sot/cloud-marketplace/c3-infra",
-   "last_deploy": "2026-12-26T05:51:58Z"
+   "last_deploy": "2026-12-26T11:24:35Z"
   },
   {
    "name": "c3-infra",
@@ -94,7 +94,7 @@
     "mcps": 0
    },
    "source": "0_claude-sot/cloud-marketplace/c3-infra",
-   "last_deploy": "2026-12-26T05:51:58Z"
+   "last_deploy": "2026-12-26T11:24:35Z"
   },
   {
    "name": "c3-infra",
@@ -109,7 +109,7 @@
     "mcps": 0
    },
    "source": "0_claude-sot/cloud-marketplace/c3-infra",
-   "last_deploy": "2026-12-26T05:51:58Z"
+   "last_deploy": "2026-12-26T11:24:35Z"
   },
   {
    "name": "ponytail",
@@ -251,9 +251,9 @@
     "mirrors"
    ],
    "blocks_or_posts": "blocks local Gradle runs (CI only)",
-   "header": "",
+   "header": "No local Gradle. Words are read with shell rules (as main-only-push): only a word in command position counts, a heredoc\nbody counts only when it feeds sh/bash, and a script run by `sh|bash|source|.` FILE or ./FILE is read and checked too.\nResidual gap: indirect runners are not followed (make, npm run, other interpreters, eval, ssh strings, and a script\ncreated by echo/printf/cp and run in the same command).",
    "version": "2.0.0",
-   "last_deploy": "2026-12-25T06:42:30Z",
+   "last_deploy": "2026-12-26T11:24:35Z",
    "loaded_by": [
     "orchestration",
     "agent"
@@ -4474,6 +4474,6 @@
   "in_sync": 49,
   "total": 63,
   "drifted": [],
-  "checked_at": "2026-12-26T06:34:30Z"
+  "checked_at": "2026-12-26T13:40:48Z"
  }
 }
