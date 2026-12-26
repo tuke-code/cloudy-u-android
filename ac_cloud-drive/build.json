@@ -1578,6 +1578,7 @@
   },
   "web": {
     "kind": "none",
+    "dir": "web",
     "reason": "#2463: the web bridge is deleted (owner order); this app is listed in WebApps again when its Kotlin Multiplatform module builds its own wasm."
   },
   "native_core": {
