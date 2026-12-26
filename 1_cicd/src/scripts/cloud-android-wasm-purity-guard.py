@@ -46,6 +46,7 @@ LIBS = "ab_cloud-libs-shared/libs"
 SHARED_BUILD = "ab_cloud-libs-shared/web/web.json"
 FOUNDATION = "ab_cloud-libs-shared/web/ai-libs/build.gradle.kts"
 GRADLE_LINE = re.compile(r"sourceSets\.main\.kotlin\.srcDirs\s*\+=\s*['\"]src/commonMain/kotlin['\"]")
+KMP_LINE = re.compile(r"""^apply plugin: ['"]org\.jetbrains\.kotlin\.multiplatform['"]""", re.M)
 KTS_LINE = re.compile(r"""^\s*sourceSets\["main"\]\.kotlin\.directories\.add\("src/commonMain/kotlin"\)""", re.M)
 KTS_SRCDIR_LINE = re.compile(r"""^\s*sourceSets(?:\.main\s*\{\s*kotlin|\.getByName\("main"\)\.kotlin)\.srcDir\("src/commonMain/kotlin"\)""", re.M)
 COMMENT = re.compile(r"//[^\n]*|/\*.*?\*/", re.S)
@@ -92,6 +93,8 @@ APP_EXEMPT = {
 }
 # #2463 the libs whose commonMain still imports their OWN BuildConfig (a generated AppConfig replaces it in their Kotlin Multiplatform module); only shrinks
 BUILDCONFIG_DEBT = {"ui-nav-bars"}
+# what is left of the android-shim DEFINES android.* / java.* / org.json names for the wasm tests that still need it (#2463): W1 does not read it
+W1_EXEMPT = ("ab_cloud-libs-shared/web/android-shim",)
 NAMESPACE = re.compile(r"""^\s*namespace\s*(?:=\s*)?['"]([\w.]+)['"]""", re.M)
 
 
@@ -103,7 +106,7 @@ def lib_allowances(root, lib, shim):
     text_nc = re.sub(r"(?m)^\s*//.*$", "", text)
     ns = NAMESPACE.search(text_nc)
     bc = ns.group(1) + ".BuildConfig" if ns and lib in BUILDCONFIG_DEBT else None
-    return shim, os.path.isdir(os.path.join(d, "src/main/res")), bc
+    return shim, any(os.path.isdir(os.path.join(d, "src", s, "res")) for s in ("main", "androidMain")), bc
 
 
 def foundation_libs(root):
@@ -157,6 +160,8 @@ def main(root):
     for label, base in roots:
         allow = lib_allowances(root, lib_of[label], shim) if label in lib_of else None
         for f in kotlin_files(base):
+            if os.path.relpath(f, root).startswith(W1_EXEMPT):
+                continue
             body = code(open(f, encoding="utf-8", errors="replace").read())
             own_bc = bool(allow and allow[2] and re.search(r"^import %s$" % re.escape(allow[2]), body, re.M))
             for n, line in enumerate(body.split("\n"), 1):
@@ -280,7 +285,8 @@ def main(root):
 
     for lib in sorted(scan):
         g = os.path.join(libs_dir, lib, "build.gradle")
-        if not os.path.isfile(g) or not GRADLE_LINE.search(open(g, encoding="utf-8").read()):
+        text = open(g, encoding="utf-8").read() if os.path.isfile(g) else ""
+        if not GRADLE_LINE.search(text) and not KMP_LINE.search(text):   # #2463 a multiplatform lib has commonMain as its own source set
             fail("W4", "%s/build.gradle does not add src/commonMain/kotlin to android.sourceSets.main.kotlin.srcDirs" % lib)
 
     print("wasm purity: %d lib(s) with commonMain, %d line(s); %d web root(s); %d forbidden pattern(s)" % (len(scan), total, len(web_roots(root)), len(forbidden)))

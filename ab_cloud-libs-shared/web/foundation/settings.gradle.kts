@@ -1,6 +1,6 @@
-// #2216 the wasm foundation's own gradle root: the seam catalogue libs:platform (../platform, S4) and libs:terminal-core (../ai-libs), compiled
-// and tested alone in headless Chrome by wasm-platform-compile.yml. The repositories and the version catalog (../gradle/libs.versions.toml:
-// Kotlin and Compose Multiplatform pinned once) are declared here.
+// #2216 the wasm foundation's own build root: what is left of android-shim (#2463: only what the ai libs and logic-wasm tests need), libs:platform
+// and libs:terminal-core, compiled and tested alone in headless Chrome by wasm-platform-compile.yml. The repositories and the version catalog are
+// declared here.
 pluginManagement {
     repositories {
         google()
@@ -48,7 +48,11 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "libs-shared-web-foundation"
+include(":android-shim")
 include(":platform")
 include(":ai-libs")
+include(":libs:ui-kit")   // #2463 a multiplatform lib: its own build file, both targets
+project(":libs:ui-kit").projectDir = file("../../libs/ui-kit")
+project(":android-shim").projectDir = file("../android-shim")
 project(":platform").projectDir = file("../platform")
 project(":ai-libs").projectDir = file("../ai-libs")

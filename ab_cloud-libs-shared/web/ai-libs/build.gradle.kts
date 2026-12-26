@@ -1,10 +1,12 @@
 import org.jetbrains.kotlin.gradle.ExperimentalWasmDsl
 
-// #2367 the terminal emulator core on wasm (libs:terminal-core, #2357): its src/commonMain (the very files its Android build compiles) and its
-// one test set. `wasmJsBrowserTest` (foundation root, run by wasm-platform-compile.yml) runs it in headless Chrome. #2463: the AI libs that stood
-// here compiled only over the deleted android-shim; they come back as Kotlin Multiplatform modules, and so does terminal-core.
+// #2367 the shared AI libs on wasm (libs:ai, model-catalogue, text-tools, decisions): each lib's src/commonMain (the very files its Android
+// build compiles) with its browser twins (src/wasmJsMain), over libs:platform and the android-shim, exactly as a generated app web root
+// compiles them. `wasmJsBrowserTest` (foundation root, run by wasm-platform-compile.yml) runs their tests in headless Chrome.
 plugins {
     alias(libs.plugins.kotlin.multiplatform)
+    alias(libs.plugins.kotlin.compose)
+    alias(libs.plugins.compose.multiplatform)
 }
 
 group = "com.diegonmarcos.fleet"
@@ -20,8 +22,28 @@ kotlin {
     }
 
     sourceSets {
-        wasmJsMain { kotlin.srcDir("../../libs/terminal-core/src/commonMain/kotlin") }
+        wasmJsMain {
+            listOf("platform", "ui-kit", "decisions", "text-tools", "model-catalogue", "ai", "terminal-core").forEach { lib ->
+                kotlin.srcDir("../../libs/$lib/src/commonMain/kotlin")
+                if (file("../../libs/$lib/src/wasmJsMain/kotlin").isDirectory) kotlin.srcDir("../../libs/$lib/src/wasmJsMain/kotlin")
+            }
+            kotlin.srcDir("../android-shim/src/wasmJsMain/kotlin")
+        }
+        commonMain.dependencies {
+            api(libs.compose.runtime)
+            api(libs.compose.foundation)
+            api(compose.material3)
+            api(libs.compose.ui)
+            api(libs.kotlinx.serialization.json)
+            // #2361 libs:platform: FleetCalendar (+ the browser zone database) and FleetBig
+            api(libs.kotlinx.datetime)
+            api(libs.bignum)
+            implementation(npm("@js-joda/timezone", "2.22.0"))
+        }
+        // the tests sit with the lib (the purity guard reads every file of a web root, and a test names org.json as the phone does)
+        wasmJsTest { kotlin.srcDir("../../libs/ai/src/wasmJsTest/kotlin") }
+        // #2357 the terminal emulator core's one test set
         wasmJsTest { kotlin.srcDir("../../libs/terminal-core/src/commonTest/kotlin") }
-        wasmJsTest.dependencies { implementation(kotlin("test")) }
+        wasmJsTest.dependencies { implementation(kotlin("test")); implementation(libs.kotlinx.coroutines.test) }
     }
 }
