@@ -15,6 +15,9 @@ For every non-merge commit in the range:
     touched the path before this one and carries a ticket tag in its subject is
     the path's owner (untagged commits are looked through, so an untagged
     "Restore ..." commit does not launder ownership);
+  * a removed line is a line of the old file that the new file no longer holds
+    (multiset difference), so a reorder or git realigning repeated blocks is not
+    a removal; raw numstat deletions are not counted;
   * removed lines in paths whose owner shares none of the commit's tags are
     "foreign" and summed over the commit;
   * a commit whose foreign removals reach THRESHOLD (200) lines fails.
@@ -30,6 +33,7 @@ Usage:
   cloud-android-sweep-guard.py --range BASE..HEAD [--threshold N]
 Exit 0 clean, 1 on a sweep, 2 on a usage error.
 """
+import collections
 import fnmatch
 import os
 import re
@@ -79,6 +83,12 @@ def owner_of(path, parent):
     return None, set()
 
 
+def removed_lines(parent, sha, old_path, new_path):
+    """Lines of the old file absent from the new one, counted with multiplicity."""
+    count = lambda ref: collections.Counter(git("show", ref, check=False).split("\n"))
+    return sum((count(parent + ":" + old_path) - count(sha + ":" + new_path)).values())
+
+
 def revert_marker_ok(message):
     for m in MARKER.finditer(message):
         if subprocess.run(["git", "cat-file", "-e", m.group(1) + "^{commit}"], capture_output=True).returncode == 0:
@@ -109,18 +119,20 @@ def check_commit(sha, threshold):
         if len(parts) < 3:
             continue
         if parts[2] == "":  # rename: the two paths follow as separate tokens
-            old_path, k = toks[k], k + 2
-            entries.append((parts[0], parts[1], old_path))
+            entries.append((parts[1], toks[k], toks[k + 1]))
+            k += 2
         else:
-            entries.append((parts[0], parts[1], parts[2]))
-    for _added, removed_s, path in entries:
+            entries.append((parts[1], parts[2], parts[2]))
+    for removed_s, path, new_path in entries:
         if not removed_s.isdigit():  # binary: "-"
             continue
-        removed = int(removed_s)
-        if removed == 0 or exempt(path):
+        if removed_s == "0" or exempt(path):
             continue
         osha, otags = owner_of(path, parent)
         if not otags or (own & otags):
+            continue
+        removed = removed_lines(parent, sha, path, new_path)
+        if not removed:
             continue
         foreign += removed
         key = "#" + "/#".join(sorted(otags)) + " (" + osha[:9] + ")"

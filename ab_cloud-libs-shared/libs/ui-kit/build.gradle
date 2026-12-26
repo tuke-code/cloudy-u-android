@@ -26,7 +26,9 @@ apply plugin: agp9 ? 'com.android.kotlin.multiplatform.library' : 'com.android.l
 apply plugin: 'org.jetbrains.kotlin.plugin.compose'
 
 kotlin {
-    wasmJs { browser() }
+    // Only for a build that compiles the web side (fleet.wasm=true in its gradle.properties): the wasm toolchain plugin applies `base` to the
+    // consumer's root project, which an Android root with its own `clean` task refuses (c3-webserver).
+    if (findProperty('fleet.wasm') == 'true') wasmJs { browser() }
 
     def jvm17 = org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17
     if (agp9) {

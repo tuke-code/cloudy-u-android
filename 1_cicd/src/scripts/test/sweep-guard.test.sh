@@ -62,7 +62,13 @@ cases() { # cases <guard> -> prints nothing, appends to $WORK/failed
     "git checkout -q HEAD~3 -- a.txt 2>/dev/null; sed -i '1,5d' a.txt; $CM 'Restore a'; sed -i '1,250d' a.txt; $CM '#1102 tidy'"
   run_case "$G" 1 "sweep: buried under a clean tip, every commit of the range is judged" \
     "sed -i '1,250d' a.txt; $CM '#1102 tidy'; echo x >> b.txt; $CM '#1102 note'"
+  run_case "$G" 1 "sweep: repeated lines removed, one copy left, each copy counts" \
+    "yes same | head -250 >> a.txt; $CM '#1101 repeat'; printf 'same\n' > t; grep -v '^same' a.txt >> t; mv t a.txt; $CM '#1102 tidy'"
   # --- must PASS (exit 0)
+  run_case "$G" 0 "a reordered file loses no line" \
+    "tac a.txt > t; mv t a.txt; $CM '#1102 reorder'"
+  run_case "$G" 0 "blocks realigned around inserted lines lose no line" \
+    "{ lines Z 1 400; sed -n '151,300p' a.txt; sed -n '1,150p' a.txt; } > t; mv t a.txt; $CM '#1102 insert'"
   run_case "$G" 0 "own file: the owning ticket may delete its own lines" \
     "sed -i '1,250d' a.txt; $CM '#1101 shrink a'"
   run_case "$G" 0 "shared tag: a subject naming both tickets may edit both" \
@@ -83,7 +89,7 @@ cases() { # cases <guard> -> prints nothing, appends to $WORK/failed
 
 : > "$WORK/failed"
 cases "$GUARD_SRC"
-if [ -s "$WORK/failed" ]; then fail "the guard misbehaves on a stated case"; cat "$WORK/failed"; else ok "every stated case behaves (9 red shapes, 8 green shapes)"; fi
+if [ -s "$WORK/failed" ]; then fail "the guard misbehaves on a stated case"; cat "$WORK/failed"; else ok "every stated case behaves (10 red shapes, 10 green shapes)"; fi
 
 # ---- the guard must also name the owner it blames
 build_repo "$WORK/repo"; base=$(git -C "$WORK/repo" rev-parse HEAD)
@@ -120,6 +126,8 @@ mutate "no look-through of untagged commits"      $'        if t:\n            r
 mutate "subject read from the whole message"      "own = tags_of(subject)"          "own = tags_of(message)"
 mutate "renames counted as deletions"             '"show", "-M",'                   '"show", "--no-renames",'
 mutate "deleted lines not summed across files"    "foreign += removed"              "foreign = max(foreign, removed)"
+mutate "raw numstat deletions counted"            "removed = removed_lines(parent, sha, path, new_path)" "removed = int(removed_s)"
+mutate "lines compared as a set, not a multiset"  'collections.Counter(git("show", ref, check=False).split("\n"))' 'collections.Counter(set(git("show", ref, check=False).split("\n")))'
 mutate "only the tip commit judged"               'git("rev-list", "--reverse", rng).split()' 'git("rev-list", "--reverse", rng).split()[-1:]'
 
 [ "$FAILURES" = 0 ] && echo "sweep-guard.test: all cases pass" || { echo "sweep-guard.test: $FAILURES failure(s)"; exit 1; }
