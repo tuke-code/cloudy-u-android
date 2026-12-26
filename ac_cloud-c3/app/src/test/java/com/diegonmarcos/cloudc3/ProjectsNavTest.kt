@@ -161,7 +161,7 @@ class ProjectsNavTest {
             }
         }
         assertTrue("most projects have a repo README entry ($withRepo)", withRepo >= 20)
-        val repoViews = File(appDir(), "../ac_cloud-me/app/src/main/java/com/diegonmarcos/cloudme/RepoViews.kt").readText()
+        val repoViews = File(appDir(), "../ac_cloud-me/app/src/main/java/com/diegonmarcos/cloudme/RepoViews.kt").src().readText()
         // the same tab order and the same derived raw URL as Cloud Me (#1932, #1961)
         assertTrue(repoViews.contains("listOf(View(HTML, \"README.html\"), View(GH, null), View(CANVAS, \"README.canvas\"), View(MD, \"README.md\"), View(SITE, null))"))
         assertEquals(listOf("html", "gh", "canvas", "md", "site"), ReadmeViews.IDS)
