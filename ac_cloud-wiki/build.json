@@ -50,46 +50,8 @@
     "log_sink_stream": "cloud-wiki"
   },
   "web": {
-    "_doc": "#2352 Cloud Wiki's web build IS the app, in partial mode (#2351): compiled from the APK's own app/src/commonMain by the WASM-MANAGED job of ship-cloud-wiki.yml, from the same commit as the APK. screens_on_web lists the pages of build.json::ui whose screens are in commonMain (the topics and the graph); the generated navigation lists every other one as \"on the APK only\" (baseline 1_cicd/src/data/web-partial-baseline.json). The pages are read at run time from the content repo's generated wiki.json (dataset_url). No per-app web project.",
-    "kind": "wasm",
-    "shared": true,
-    "partial": true,
-    "screens_on_web": [
-      "math",
-      "cs",
-      "physics",
-      "astronomy",
-      "eng",
-      "medicine",
-      "anthropology",
-      "beliefs",
-      "art",
-      "theater",
-      "music",
-      "movies",
-      "graph",
-      "sacred-sciences",
-      "harmonics",
-      "symbolic-architecture",
-      "divination",
-      "alchemy",
-      "ceremonial-magic",
-      "folk-magic",
-      "talismans",
-      "western-esoteric",
-      "eastern-esoteric",
-      "mystery-schools"
-    ],
-    "entry": "com.diegonmarcos.cloudwiki.AppRoot",
-    "dataset_url": "https://raw.githubusercontent.com/diegonmarcos/Projects-Library-KG/main/wiki.json",
-    "docs": {
-      "ui.sections": "build.json::ui.sections",
-      "dataset_url": "build.json::web.dataset_url"
-    },
-    "artifact": "Cloud-Wiki.wasm.zip",
-    "gh_asset": "Cloud-Wiki.wasm.zip",
-    "portal_slug": "cloud-wiki",
-    "size_budget_mb": 20
+    "kind": "none",
+    "reason": "#2463: the web bridge is deleted (owner order); this app is listed in WebApps again when its Kotlin Multiplatform module builds its own wasm."
   },
   "release": {
     "artifact": {

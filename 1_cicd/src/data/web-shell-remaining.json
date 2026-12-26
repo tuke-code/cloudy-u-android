@@ -1,10 +1,31 @@
 {
-  "_doc": "#2456 (owner order 2026-12-26: no hand-made web app), cloud-android-web-parity-guard.py F1 F2 F3 F4. An app's wasm is the app's own src/commonMain compiled through the generated web root (build.json::web kind wasm with shared true); nothing else is published. shells: the <app>/web gradle roots that remain; each compiles the app's own app/src/commonMain (F4) and publishes nothing (deleted when the app flips to web.shared, never added). unshared: apps of kind wasm that are not shared; empty since #2456 and it stays empty (F2). F3: Cloud C3's hand-kept shared-file list (data/web_shared.json) stays gone. Lower count in the commit that removes a shell; never raise it.",
-  "shells": [
-    "aa_cloud-superapp",
-    "ac_cloud-drive"
-  ],
-  "count": 2,
+  "_doc": "#2456 / #2463, cloud-android-web-parity-guard.py. Nothing is published as wasm until an app's Kotlin Multiplatform module builds it (F2); the web bridge is deleted. shells: the <app>/web gradle roots that remain (none; never added). unshared: empty and stays empty. shared_source: the apps whose commonMain and wasmJsMain the deleted bridge compiled, still held to G5 G7 (their KMP modules compile those files). ui_in_common: those of them with every screen in commonMain (G2). Neither list loses an app.",
+  "shells": [],
+  "count": 0,
   "unshared": [],
-  "unshared_count": 0
+  "unshared_count": 0,
+  "ui_in_common": [
+    "ac_c3-morpheus",
+    "ac_c3-watchdog",
+    "ac_c3-watchtower",
+    "ac_cloud-shopping",
+    "ad_Hardtech-BioMed"
+  ],
+  "shared_source": [
+    "ac_c3-morpheus",
+    "ac_c3-watchdog",
+    "ac_c3-watchtower",
+    "ac_cloud-c3",
+    "ac_cloud-calc",
+    "ac_cloud-mail",
+    "ac_cloud-me",
+    "ac_cloud-search",
+    "ac_cloud-shopping",
+    "ac_cloud-tasks",
+    "ac_cloud-tools-small-llms",
+    "ac_cloud-vault",
+    "ac_cloud-wiki",
+    "ad_Capital-Stack-FinTerminal",
+    "ad_Hardtech-BioMed"
+  ]
 }

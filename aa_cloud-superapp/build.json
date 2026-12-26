@@ -15111,8 +15111,7 @@
   },
   "web": {
     "kind": "none",
-    "dir": "web",
-    "reason": "#2456: the hand-made page is deleted and nothing is published (owner order: only wasm generated from the app's own source). web/ holds no source; it only compiles this app's app/src/commonMain for Kotlin/Wasm (app-commonmain-wasm-compile.yml)."
+    "reason": "#2463: the web bridge is deleted (owner order); this app is listed in WebApps again when its Kotlin Multiplatform module builds its own wasm."
   },
   "deploy": {
     "host": "local",

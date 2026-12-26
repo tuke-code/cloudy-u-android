@@ -1,7 +1,6 @@
-// #2216 the wasm foundation's own gradle root: the Android compatibility layer for Kotlin/Wasm (../android-shim, S3) and the seam catalogue
-// libs:platform (../platform, S4), compiled and tested alone in headless Chrome by wasm-platform-compile.yml. A root of its own, NOT a project of the
-// shared web root (..), so the shell pages that include that root configure exactly what they did before. The repositories and the toolchain
-// block are the shared root's; the version catalog is that root's (Kotlin and Compose Multiplatform pinned once).
+// #2216 the wasm foundation's own gradle root: the seam catalogue libs:platform (../platform, S4) and libs:terminal-core (../ai-libs), compiled
+// and tested alone in headless Chrome by wasm-platform-compile.yml. The repositories and the version catalog (../gradle/libs.versions.toml:
+// Kotlin and Compose Multiplatform pinned once) are declared here.
 pluginManagement {
     repositories {
         google()
@@ -49,9 +48,7 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "libs-shared-web-foundation"
-include(":android-shim")
 include(":platform")
 include(":ai-libs")
-project(":android-shim").projectDir = file("../android-shim")
 project(":platform").projectDir = file("../platform")
 project(":ai-libs").projectDir = file("../ai-libs")

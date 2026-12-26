@@ -206,15 +206,8 @@
     "fleet": "browser"
   },
   "web": {
-    "_doc": "#2353 Cloud Search's web build IS the app, in partial mode (#2351): the WASM-MANAGED job of ship-cloud-search.yml builds it from the APK's own commit (search-core and the shared libs of the module map). No screen is in app/src/commonMain yet, so the generated navigation lists every page of build.json::ui as \"on the APK only\" (web-partial-baseline.json). No per-app web project.",
-    "kind": "wasm",
-    "shared": true,
-    "partial": true,
-    "screens_on_web": [],
-    "artifact": "Cloud-Search.wasm.zip",
-    "gh_asset": "Cloud-Search.wasm.zip",
-    "portal_slug": "cloud-search",
-    "size_budget_mb": 20
+    "kind": "none",
+    "reason": "#2463: the web bridge is deleted (owner order); this app is listed in WebApps again when its Kotlin Multiplatform module builds its own wasm."
   },
   "tests": {
     "_doc": "Read by 1_cicd/dist/scripts/cloud-android-test-engine.sh, which the ship workflow runs before it builds.",

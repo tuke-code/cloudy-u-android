@@ -13,7 +13,7 @@
     {"file": "ac_cloud-c3/app/src/commonMain/kotlin/com/diegonmarcos/cloudc3/C3BottomNav.kt", "line": "import com.diegonmarcos.superapp.navbarbottom.NavBarBottom",
      "why": "FALSE POSITIVE: the lib is genuinely commonMain (libs/ui-nav-bars/src/commonMain/.../navbarbottom/NavBarBottom.kt). Fable-delegated approval."},
     {"file": "ac_cloud-c3/app/src/commonMain/kotlin/com/diegonmarcos/cloudc3/cloud/IndexTiles.kt", "line": "import androidx.compose.ui.res.painterResource",
-     "why": "REAL DEBT, ticket #2267: compiles on wasm only through the android-shim Resources.kt and takes an Int iconRes; move to multiplatform compose resources, then delete this entry. Fable-delegated approval."}
+     "why": "REAL DEBT, ticket #2267:  takes an Int iconRes; move to multiplatform compose resources, then delete this entry. Fable-delegated approval."}
   ],
   "baseline": {
      "apps": {"ac_cloud-tasks": 662,
@@ -62,7 +62,7 @@
     },
     "total": 19036
   },
-  "_shim_doc": "#2216 S3 shim_allowed: THE cap of the Android compatibility layer for Kotlin/Wasm (ab_cloud-libs-shared/web/android-shim): exactly the public names it declares under android.*, androidx.*, org.json and java.* (cloud-android-web-parity-guard.py S1 fails on a name it declares that is not listed, and on a listed name it does not declare). A screen file that names only these compiles unchanged for the browser (tier T2); any other platform name is a device or blocking API (tier T3) and goes behind a libs:platform seam. The layer grows by compiler error: a name is added here, once for the whole fleet, in the commit that implements it.",
+  "_shim_doc": "#2463: the android-shim is deleted; shim_allowed is what a lib's commonMain may still import until that lib is a Kotlin Multiplatform module. It only shrinks (cloud-android-web-parity-guard.py S1).",
   "shim_allowed": [
     "android.content.ActivityNotFoundException",
     "android.content.ClipData",

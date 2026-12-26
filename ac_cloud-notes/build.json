@@ -1206,7 +1206,7 @@
   },
   "web": {
     "kind": "none",
-    "reason": "#2456: the hand-made web page is deleted (owner order); this app is listed in WebApps again when its wasm is generated from its own src/commonMain (web.shared)."
+    "reason": "#2463: the web bridge is deleted (owner order); this app is listed in WebApps again when its Kotlin Multiplatform module builds its own wasm."
   },
   "tests": {
     "_doc": "Shell testers under ac_cloud-notes/test/ that prove licence-cleanliness and app identity WITHOUT a build. Read by cloud-android-test-engine.sh::tests.shell.",

@@ -20,95 +20,39 @@
     "aa_cloud-superapp": ["ab_cloud-libs-shared/build.json"],
     "ab_cloud-libs-shared/keyboard-engines": ["ab_cloud-keyboard-libs/**"],
     "ac_cloud-c3": [
-      "ab_cloud-libs-shared/web/**",
       "ab_cloud-libs-shared/libs/platform/src/commonMain/**",
-      "ab_cloud-libs-shared/libs/platform/src/wasmJsMain/**",
-      "ab_cloud-libs-shared/libs/ui-kit/src/commonMain/**",
-      "1_cicd/src/cicd/_ship-wasm.yml",
-      "1_cicd/src/data/version-floor.json",
-      "1_cicd/src/scripts/cloud-android-web-root.py"
+      "ab_cloud-libs-shared/libs/ui-kit/src/commonMain/**"
     ],
     "ac_cloud-tasks": [
-      "ab_cloud-libs-shared/web/**",
       "ab_cloud-libs-shared/libs/platform/src/commonMain/**",
-      "ab_cloud-libs-shared/libs/platform/src/wasmJsMain/**",
       "ab_cloud-libs-shared/libs/ui-kit/src/commonMain/**",
       "aa_cloud-superapp/build.json",
-      "aa_cloud-superapp/data/linktree.json",
-      "1_cicd/src/cicd/_ship-wasm.yml",
-      "1_cicd/src/data/version-floor.json",
-      "1_cicd/src/scripts/cloud-android-web-root.py"
+      "aa_cloud-superapp/data/linktree.json"
     ],
     "ac_cloud-search": [
-      "ab_cloud-libs-shared/web/**",
       "ab_cloud-libs-shared/libs/platform/src/commonMain/**",
-      "ab_cloud-libs-shared/libs/platform/src/wasmJsMain/**",
       "ab_cloud-libs-shared/libs/ui-kit/src/commonMain/**",
       "aa_cloud-superapp/build.json",
-      "aa_cloud-superapp/data/linktree.json",
-      "1_cicd/src/cicd/_ship-wasm.yml",
-      "1_cicd/src/data/version-floor.json",
-      "1_cicd/src/scripts/cloud-android-web-root.py"
+      "aa_cloud-superapp/data/linktree.json"
     ],
     "ac_cloud-tools-small-llms": [
-      "ab_cloud-libs-shared/web/**",
       "aa_cloud-superapp/build.json",
-      "aa_cloud-superapp/data/linktree.json",
-      "1_cicd/src/cicd/_ship-wasm.yml",
-      "1_cicd/src/data/version-floor.json",
-      "1_cicd/src/scripts/cloud-android-web-root.py"
+      "aa_cloud-superapp/data/linktree.json"
     ],
     "ad_Capital-Stack-FinTerminal": [
-      "ab_cloud-libs-shared/web/**",
       "aa_cloud-superapp/build.json",
-      "aa_cloud-superapp/data/linktree.json",
-      "1_cicd/src/cicd/_ship-wasm.yml",
-      "1_cicd/src/data/version-floor.json",
-      "1_cicd/src/scripts/cloud-android-web-root.py"
+      "aa_cloud-superapp/data/linktree.json"
     ],
     "ac_cloud-calc": [
-      "ab_cloud-libs-shared/web/**",
       "aa_cloud-superapp/build.json",
-      "aa_cloud-superapp/data/linktree.json",
-      "1_cicd/src/cicd/_ship-wasm.yml",
-      "1_cicd/src/data/version-floor.json",
-      "1_cicd/src/scripts/cloud-android-web-root.py"
+      "aa_cloud-superapp/data/linktree.json"
     ],
     "ac_cloud-vault": [
-      "ab_cloud-libs-shared/web/**",
       "ab_cloud-libs-shared/libs/platform/src/commonMain/**",
-      "ab_cloud-libs-shared/libs/platform/src/wasmJsMain/**",
-      "ab_cloud-libs-shared/libs/ui-kit/src/commonMain/**",
-      "1_cicd/src/cicd/_ship-wasm.yml",
-      "1_cicd/src/data/version-floor.json",
-      "1_cicd/src/scripts/cloud-android-web-root.py"
-    ],
-    "ac_cloud-shopping": [
-      "ab_cloud-libs-shared/web/**",
-      "1_cicd/src/cicd/_ship-wasm.yml",
-      "1_cicd/src/data/version-floor.json",
-      "1_cicd/src/scripts/cloud-android-web-root.py"
-    ],
-    "ac_c3-morpheus": [
-      "ab_cloud-libs-shared/web/**",
-      "1_cicd/src/cicd/_ship-wasm.yml",
-      "1_cicd/src/data/version-floor.json",
-      "1_cicd/src/scripts/cloud-android-web-root.py"
-    ],
-    "ac_c3-watchdog": [
-      "ab_cloud-libs-shared/web/**",
-      "1_cicd/src/cicd/_ship-wasm.yml",
-      "1_cicd/src/data/version-floor.json",
-      "1_cicd/src/scripts/cloud-android-web-root.py"
-    ],
-    "ac_c3-watchtower": [
-      "ab_cloud-libs-shared/web/**",
-      "1_cicd/src/cicd/_ship-wasm.yml",
-      "1_cicd/src/data/version-floor.json",
-      "1_cicd/src/scripts/cloud-android-web-root.py"
+      "ab_cloud-libs-shared/libs/ui-kit/src/commonMain/**"
     ]
   },
-  "_doc_explicit_inputs": "Non-lib inputs an app watches on purpose. #876: the wasm pages (ac_cloud-store/web, workflow ship-cloud-store-wasm.yml) ship alone and watch the shared web root, the src/commonMain of each lib in ab_cloud-libs-shared/web/web.json::libs, their tester and their own workflow + template; the APK workflow excludes the web dir. ab_cloud-libs-shared/build.json carries firestack.artifact (the prebuilt netstack aar pin SuperApp links): advancing the pin IS a change to what ships and touches no app dir.",
+  "_doc_explicit_inputs": "Non-lib inputs an app watches on purpose. ab_cloud-libs-shared/build.json carries firestack.artifact (the prebuilt netstack aar pin SuperApp links): advancing the pin IS a change to what ships and touches no app dir.",
   "own_extra_globs": ["1_cicd/src/scripts/cloud-*-engine.sh", "1_cicd/src/scripts/cloud-*-fork-engine.sh"],
   "_doc_own_extra_globs": "An app's fork/source engine script is the app's own code (single consumer), so it counts as owned."
 }

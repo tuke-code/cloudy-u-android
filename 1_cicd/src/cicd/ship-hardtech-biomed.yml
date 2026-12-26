@@ -75,14 +75,6 @@ on:
       - "ab_cloud-libs-shared/libs/ui-nav-bars/**"
       - "ab_cloud-libs-shared/libs/web-core/**"
       - "ad_Hardtech-BioMed/**"
-      - "1_cicd/src/cicd/_ship-wasm.yml"  # wasm-managed
-      - "1_cicd/src/data/version-floor.json"  # wasm-managed
-      - "1_cicd/src/scripts/cloud-android-web-root.py"  # wasm-managed
-      - "aa_cloud-superapp/build.json"  # wasm-managed
-      - "ab_cloud-libs-shared/web/**"  # wasm-managed
-      - "ac_cloud-nav/app/src/main/assets/space/OrbitControls.js"  # wasm-managed
-      - "ac_cloud-nav/app/src/main/assets/space/three.core.min.js"  # wasm-managed
-      - "ac_cloud-nav/app/src/main/assets/space/three.module.min.js"  # wasm-managed
       - "!ab_cloud-libs-shared/libs/**/*.md"
       - "ab_cloud-libs-shared/libs/bottomnav/**/assets/**"
       - "ab_cloud-libs-shared/libs/bottomnav/**/res/**"
@@ -468,16 +460,3 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: sh 1_cicd/dist/scripts/cloud-android-publish-gate.sh stamp "$WORK_DIR" "${{ matrix.abi }}"
-  # ── WASM-MANAGED: injected by cloud-android-wasm-inject.py from ad_Hardtech-BioMed/build.json::web (#2216); edit that, never this block ──
-  # The Kotlin/Wasm of the same commit, compiled from the app's own source; it publishes only when its parity job is green and never holds the APK back.
-  wasm:
-    name: "Kotlin/Wasm of the same commit (hardtech-biomed)"
-    uses: ./.github/workflows/_ship-wasm.yml
-    with:
-      app_dir: ad_Hardtech-BioMed
-      app_name: hardtech-biomed
-      asset: Hardtech-BioMed.wasm.zip
-      portal_slug: hardtech-biomed
-      size_budget_mb: 20
-    secrets: inherit
-  # ── end WASM-MANAGED ──

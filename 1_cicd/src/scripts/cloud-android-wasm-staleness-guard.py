@@ -9,10 +9,11 @@ asset's <asset>.source sidecar with the 40-hex commit the bytes were built from 
       red) while the newest ship run holding the declaring commit is queued or in progress and that commit is younger than
       --grace-minutes; a failed, cancelled or missing run, or one that finished without publishing, is red
   S2  its commit is a commit of this repository
-  S3  the newest commit touching the workflow's trigger paths (#2216: for a shared app, the inputs its own ship builds the wasm from,
-      cloud-android-web-root.py inputs) is the sidecar commit or one of its
+  S3  the newest commit touching the workflow's trigger paths is the sidecar commit or one of its
       ancestors; otherwise the page trails the app. A commit younger than --grace-minutes is given
       the time its own ship run needs.
+
+#2463 with no wasm page declared there is nothing to judge: clean.
 
 USAGE  cloud-android-wasm-staleness-guard.py [--root R] [--sidecars DIR] [--runs DIR] [--grace-minutes N] [--tag latest]
        --sidecars DIR reads DIR/<asset>.source instead of the release, --runs DIR reads DIR/<workflow>.json instead of the
@@ -75,6 +76,13 @@ def main():
     ap.add_argument("--tag", default="latest")
     a = ap.parse_args()
     root = os.path.abspath(a.root)
+    pages = []
+    for bj in sorted(glob.glob(os.path.join(root, "*", "build.json"))):
+        cfg = json.load(open(bj)); web = cfg.get("web")
+        if isinstance(web, dict) and (web.get("kind") or ("wasm" if web.get("dir") else None)) == "wasm":
+            pages.append((bj, cfg, web))
+    if not pages:   # #2463 no wasm declared is a clean state: there is no sidecar to read
+        print("wasm staleness: 0 page(s) declared"); return 0
     sidecars = a.sidecars
     if not sidecars:
         sidecars = os.path.join(os.environ.get("RUNNER_TEMP", "/tmp"), "wasm-sidecars")
@@ -83,20 +91,10 @@ def main():
         if r.returncode:
             print("FAIL S1 cannot download the sidecars of release %s" % a.tag); return 1
     bad, n, pending = [], 0, 0
-    for bj in sorted(glob.glob(os.path.join(root, "*", "build.json"))):
-        cfg = json.load(open(bj)); web = cfg.get("web")
-        if not isinstance(web, dict) or (web.get("kind") or ("wasm" if web.get("dir") else None)) != "wasm":
-            continue
+    for bj, cfg, web in pages:
         app, name = os.path.basename(os.path.dirname(bj)), cfg["name"]
         wf = os.path.join(root, "1_cicd/src/cicd/ship-%s-wasm.yml" % name)
-        if web.get("shared") is True:
-            # #2216 a shared app's wasm is built by its own ship (WASM-MANAGED) from what cloud-android-web-root.py inputs lists: the same
-            # paths its publish gate hashes, so "newer than the sidecar" means exactly "the wasm trails the commit its APK was built from".
-            r = subprocess.run([sys.executable, os.path.join(root, "1_cicd/src/scripts/cloud-android-web-root.py"), "inputs", app], capture_output=True, text=True)
-            paths = r.stdout.split() if r.returncode == 0 else []
-            wf = os.path.join(root, "1_cicd/src/cicd/ship-%s.yml" % name)
-        else:
-            paths = trigger_paths(open(wf).read()) if os.path.isfile(wf) else []
+        paths = trigger_paths(open(wf).read()) if os.path.isfile(wf) else []
         if not paths:
             bad.append("S3 %s: no trigger paths in %s" % (app, os.path.relpath(wf, root))); continue
         n += 1

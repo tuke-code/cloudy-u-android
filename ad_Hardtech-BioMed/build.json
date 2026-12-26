@@ -35,24 +35,8 @@
     "log_sink_stream": "hardtech-biomed"
   },
   "web": {
-    "_doc": "#2352 the web build IS the app: compiled from app/src/commonMain (AppRoot, which MainActivity and the generated web host both call), no web project. The 3D viewer is libs:cad-core's page in an iframe: static_assets serves it and its loaders as files, copy_assets is the three.js the APK build copies from Cloud Nav.",
-    "kind": "wasm",
-    "shared": true,
-    "entry": "com.diegonmarcos.hardtechbiomed.AppRoot",
-    "artifact": "Hardtech-BioMed.wasm.zip",
-    "gh_asset": "Hardtech-BioMed.wasm.zip",
-    "portal_slug": "hardtech-biomed",
-    "size_budget_mb": 20,
-    "copy_assets": {
-      "space/three.module.min.js": "../ac_cloud-nav/app/src/main/assets/space/three.module.min.js",
-      "space/three.core.min.js": "../ac_cloud-nav/app/src/main/assets/space/three.core.min.js",
-      "space/OrbitControls.js": "../ac_cloud-nav/app/src/main/assets/space/OrbitControls.js"
-    },
-    "static_assets": [
-      "cad/",
-      "cgc/",
-      "space/"
-    ]
+    "kind": "none",
+    "reason": "#2463: the web bridge is deleted (owner order); this app is listed in WebApps again when its Kotlin Multiplatform module builds its own wasm."
   },
   "release": {
     "artifact": {

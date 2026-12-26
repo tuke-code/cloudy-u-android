@@ -1,11 +1,9 @@
 #!/usr/bin/env python3
 """cloud-android-web-parity-run -- #2216 G1 G3 G4, the RUNTIME half of "the wasm is the same app as the APK".
 
-The parity jobs of 1_cicd/src/cicd/_ship-wasm.yml open the app's ONE root composable (build.json::web.entry, the function MainActivity and the
-generated web host both call) at every declared leaf page of build.json::ui, on the same fixture, on both targets:
-  Android  Robolectric (native graphics) + Roborazzi, through the app's own Gradle root and parity.init.gradle (job parity_android)
-  browser  Compose Multiplatform ui-test in headless Chrome, through the generated web root (job parity_wasm)
-Both sides dump the semantics with the ONE shared dumper (libs:platform ParitySemantics) and capture the root at 412 x 915 dp, density 2.625.
+Each side (Robolectric + Roborazzi on Android, Compose Multiplatform ui-test in the browser) renders every declared leaf page of build.json::ui,
+dumps the semantics with the ONE shared dumper (libs:platform ParitySemantics) and captures the root at 412 x 915 dp, density 2.625; this compares
+the two directories. #2463: the web bridge that produced them is deleted; an app's Kotlin Multiplatform module produces them again.
   G1  every declared leaf page is resolved by the router: the dump of page P carries exactly one page mark (Modifier.fleetPage), equal to P, on
       both targets, and both targets produced every page
   G3  the two semantics dumps of every page are EQUAL, line for line, after the declared differences only
@@ -23,20 +21,11 @@ Declared differences (build.json::web), each checked AS such, never silently ign
 
 usage:
   cloud-android-web-parity-run.py pages   APP
-  cloud-android-web-parity-run.py fixture APP OUT_FILE
-  cloud-android-web-parity-run.py android APP GEN_DIR
-  cloud-android-web-parity-run.py wasm    APP WEB_ROOT RECEIVER_URL
-  cloud-android-web-parity-run.py receive OUT_DIR PORT FIXTURE APP_BUNDLE      (serves the fixture and the bundle, stores what the browser posts)
   cloud-android-web-parity-run.py compare APP ANDROID_DIR WASM_DIR REPORT_DIR
-#2351 partial mode: the pages above are web.screens_on_web; the browser run also opens the generated navigation at every other declared page, and
-compare requires each to be in data/web-partial-baseline.json and to show its "on the APK only" state.
 EXIT 0 ok, 1 parity broken, 2 usage
 """
-import base64, http.server, importlib.util, json, os, re, sys, threading
+import base64, json, os, re, sys
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-TEMPLATES = "ab_cloud-libs-shared/web/web-root/parity"
-PKG_DIR = "com/diegonmarcos/fleet/parity/generated"
 # The fixed viewport of the plan (3.2 G4) and of the shared-lib screenshot baseline: 412 x 915 dp at 420 dpi.
 WIDTH_DP, HEIGHT_DP, DENSITY = 412, 915, 2.625
 WIDTH_PX, HEIGHT_PX = round(WIDTH_DP * DENSITY), round(HEIGHT_DP * DENSITY)
@@ -71,19 +60,11 @@ def repo_root():
     sys.exit("cloud-android-web-parity-run: run inside cloudy-u-android")
 
 
-def web_root_module():
-    spec = importlib.util.spec_from_file_location("web_root", os.path.join(HERE, "cloud-android-web-root.py"))
-    m = importlib.util.module_from_spec(spec)
-    sys.path.insert(0, HERE)
-    spec.loader.exec_module(m)
-    return m
-
-
 def load_app(root, app):
     cfg = json.load(open(os.path.join(root, app, "build.json")))
     web = cfg.get("web") or {}
-    if web.get("kind") != "wasm" or web.get("shared") is not True:
-        sys.exit("%s: runtime parity runs for web.kind wasm with web.shared true only" % app)
+    if web.get("kind") != "wasm":
+        sys.exit("%s: runtime parity runs for web.kind wasm only" % app)
     return cfg, web
 
 
@@ -114,186 +95,6 @@ def leaf_pages(cfg):
         if not re.match(r"^[A-Za-z0-9_.-]+$", p):
             sys.exit("page id %r cannot name a parity file" % p)
     return out
-
-
-def kstr(s):
-    return '"' + s.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$") + '"'
-
-
-def fill(root, name, values):
-    text = open(os.path.join(root, TEMPLATES, name), encoding="utf-8").read()
-    for k, v in values.items():
-        text = text.replace("@%s@" % k, v)
-    left = sorted(set(re.findall(r"@[A-Z_]+@", text)))
-    if left:
-        sys.exit("%s: template placeholders with no value: %s" % (name, " ".join(left)))
-    return text
-
-
-def b64(s):
-    return base64.b64encode(s.encode("utf-8") if isinstance(s, str) else s).decode()
-
-
-def fixture(root, app, out_file):
-    """The ONE parity fixture both halves read (libs:platform ParityFixture): the app's documents, its recorded replies, its initial stores."""
-    cfg, web = load_app(root, app)
-    wr = web_root_module()
-    lines = ["fleet-parity-fixture/1"]
-    for name, (_src, text) in sorted(wr.docs_of(root, app, cfg).items()):
-        if not re.match(r"^[A-Za-z0-9_.-]+$", name):
-            sys.exit("%s: document name %r cannot be a fixture record" % (app, name))
-        lines.append("D %s %s" % (name, b64(text)))
-    fx = os.path.join(root, app, "test", "fixtures")
-    replies = os.path.join(fx, "replies.json")
-    if os.path.isfile(replies):
-        for url, r in sorted(json.load(open(replies)).items()):
-            if url.startswith("_"):
-                continue
-            lines.append("R %s %d %s" % (b64(url), int(r["code"]), b64(r.get("body", ""))))
-    kv = os.path.join(fx, "kv.json")
-    if os.path.isfile(kv):
-        for store, vals in sorted(json.load(open(kv)).items()):
-            if store.startswith("_"):
-                continue
-            for k, v in sorted(vals.items()):
-                lines.append("K %s %s %s" % (b64(store), b64(k), b64(str(v))))
-    os.makedirs(os.path.dirname(os.path.abspath(out_file)), exist_ok=True)
-    open(out_file, "w").write("\n".join(lines) + "\n")
-    print("parity fixture for %s: %d document(s), %d record(s) -> %s" % (app, sum(1 for l in lines if l[0] == "D"), len(lines) - 1, out_file))
-
-
-PARTIAL = "1_cicd/src/data/web-partial-baseline.json"
-APK_ONLY_TAG = "web_apk_only"   # ab_cloud-libs-shared/web/web-root/Partial.kt.in
-APK_ONLY_TEST = """private fun apkOnly(id: String) = runSkikoComposeUiTest(size = Size(@WIDTH_PX@f, @HEIGHT_PX@f), density = Density(@DENSITY@f)) {
-    installHost()
-    val font = Base64.decode(get("fallback-font.b64"))
-    val platform = ParityFixture.parse(get("fixture")).platform()
-    setContent {
-        CompositionLocalProvider(LocalAppPlatform provides platform) {
-            FleetFonts({ font }) { Box(Modifier.fillMaxSize()) { com.diegonmarcos.fleet.webroot.PartialApp(id) { } } }
-        }
-    }
-    var dump = ""
-    var tries = 0
-    while ("web_nav_" !in dump) {   // the fonts gate opens, then the navigation draws; compare() judges what it drew
-        check(++tries < 300) { "the partial navigation did not draw within 30 s" }
-        withContext(Dispatchers.Default) { delay(100) }
-        awaitIdle()
-        dump = ParitySemantics.dump(onRoot(useUnmergedTree = true).fetchSemanticsNode())
-    }
-    post("$id.sem", dump)
-}
-"""
-
-
-def apk_only_pages(cfg, web):
-    """#2351 partial mode: the declared leaf pages the generated page lists as on the APK only."""
-    if web.get("partial") is not True:
-        return []
-    return [p for p in leaf_pages(cfg) if p not in (web.get("screens_on_web") or [])]
-
-
-def apk_only_state(sem, label):
-    """True when the dump holds the on-the-APK-only pane and that pane names [label]."""
-    lines = sem.split("\n")
-    for i, line in enumerate(lines):
-        if "tag=" + APK_ONLY_TAG in line.split():
-            depth = len(line) - len(line.lstrip())
-            for child in lines[i + 1:]:
-                if len(child) - len(child.lstrip()) <= depth:
-                    break
-                if child.strip() == "text=%s: on the APK only" % label:
-                    return True
-    return False
-
-
-def values_of(root, app):
-    cfg, web = load_app(root, app)
-    entry = web.get("entry") or ""
-    if not re.match(r"^[a-z][\w.]*\.[A-Z]\w*$", entry):
-        sys.exit("%s/build.json: web.entry must be the fully qualified root composable, got %r" % (app, entry))
-    pages = leaf_pages(cfg)
-    if web.get("partial") is True:   # #2351 partial mode: the screens that are in commonMain, the only ones the page draws
-        pages = [p for p in pages if p in (web.get("screens_on_web") or [])]
-    if not pages:
-        sys.exit("%s/build.json::ui declares no page" % app)
-    return cfg, pages, {"APP_DIR": app, "ENTRY": entry}
-
-
-def android(root, app, gen_dir):
-    cfg, pages, v = values_of(root, app)
-    v["PAGES"] = ", ".join(kstr(p) for p in pages)
-    d = os.path.join(gen_dir, PKG_DIR)
-    os.makedirs(d, exist_ok=True)
-    open(os.path.join(d, "FleetParityTest.kt"), "w").write(fill(root, "AndroidParityTest.kt.in", v))
-    print("android parity test for %s: %d page(s) -> %s" % (app, len(pages), d))
-
-
-def wasm(root, app, web_root, receiver):
-    cfg, pages, v = values_of(root, app)
-    wr = web_root_module()
-    app_ns = wr.namespace_of(root, dict(wr.module_dirs(root, app))["app"])
-    if not app_ns:
-        sys.exit("%s: no namespace for the app module" % app)
-    only = apk_only_pages(cfg, load_app(root, app)[1])
-    size = {"WIDTH_PX": str(WIDTH_PX), "HEIGHT_PX": str(HEIGHT_PX), "DENSITY": str(DENSITY)}
-    helper = APK_ONLY_TEST if only else ""
-    for k, x in size.items():
-        helper = helper.replace("@%s@" % k, x)
-    v.update({"APK_ONLY": helper, "APP_PACKAGE": app_ns, "RECEIVER": receiver.rstrip("/"), "WIDTH_PX": str(WIDTH_PX), "HEIGHT_PX": str(HEIGHT_PX), "DENSITY": str(DENSITY),
-              "TESTS": "\n".join(["    @Test fun page_%d() = page(%s)" % (i, kstr(p)) for i, p in enumerate(pages)]
-                                 + ["    @Test fun apk_only_%d() = apkOnly(%s)" % (i, kstr(p)) for i, p in enumerate(only)])})
-    d = os.path.join(web_root, "src/wasmJsTest/kotlin", PKG_DIR)
-    os.makedirs(d, exist_ok=True)
-    open(os.path.join(d, "FleetParityTest.kt"), "w").write(fill(root, "WasmParityTest.kt.in", v))
-    k = os.path.join(web_root, "karma.config.d")
-    os.makedirs(k, exist_ok=True)
-    open(os.path.join(k, "parity.js"), "w").write(open(os.path.join(root, TEMPLATES, "karma-parity.js")).read())
-    print("browser parity test for %s: %d page(s), %d on the APK only -> %s" % (app, len(pages), len(only), d))
-
-
-def receive(out_dir, port, fixture_file, bundle_file):
-    os.makedirs(out_dir, exist_ok=True)
-    served = {"/fixture": fixture_file, "/app-bundle.json": bundle_file}
-    font = os.path.join(os.path.dirname(bundle_file), "fleet-fallback-symbols.ttf")   # the font file the page bundles, for the host's FleetFonts gate
-    if os.path.isfile(font):
-        b = os.path.join(out_dir, "..", "fallback-font.b64")
-        open(b, "w").write(base64.b64encode(open(font, "rb").read()).decode())
-        served["/fallback-font.b64"] = b
-
-    class H(http.server.BaseHTTPRequestHandler):
-        def cors(self):
-            self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Access-Control-Allow-Headers", "*")
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-
-        def do_OPTIONS(self):
-            self.send_response(204); self.cors(); self.end_headers()
-
-        def do_GET(self):
-            f = served.get(self.path)
-            if not f:
-                self.send_response(404); self.cors(); self.end_headers(); return
-            body = open(f, "rb").read()
-            self.send_response(200); self.cors()
-            self.send_header("Content-Type", "text/plain; charset=utf-8"); self.send_header("Content-Length", str(len(body)))
-            self.end_headers(); self.wfile.write(body)
-
-        def do_POST(self):
-            name = os.path.basename(self.path)
-            if not re.match(r"^[A-Za-z0-9_.-]+\.(sem|pages|rgba)$", name):
-                self.send_response(400); self.cors(); self.end_headers(); return
-            n = int(self.headers.get("Content-Length") or 0)
-            data = self.rfile.read(n)
-            open(os.path.join(out_dir, name), "wb").write(data)
-            self.send_response(200); self.cors(); self.end_headers()
-
-        def log_message(self, fmt, *args):
-            sys.stderr.write("receiver: " + (fmt % args) + "\n")
-
-    srv = http.server.ThreadingHTTPServer(("127.0.0.1", int(port)), H)
-    print("parity receiver on 127.0.0.1:%s -> %s" % (port, out_dir), flush=True)
-    srv.serve_forever()
 
 
 # ── compare ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -387,7 +188,9 @@ def compare(root, app, adir, wdir, report):
     from PIL import Image
     cfg, web = load_app(root, app)
     declared = leaf_pages(cfg)
-    pages = values_of(root, app)[1]   # the pages both halves ran: every declared one, or a partial app's screens_on_web
+    pages = declared
+    if not pages:
+        sys.exit("%s/build.json::ui declares no page" % app)
     os.makedirs(report, exist_ok=True)
     unavailable = {u["page"]: u for u in (web.get("unavailable") or []) if isinstance(u, dict) and u.get("page")}
     labels = [l for l in (web.get("private_labels") or []) if isinstance(l, dict)]
@@ -401,24 +204,6 @@ def compare(root, app, adir, wdir, report):
     for u in unavailable:
         if u not in declared:
             bad.append("%s: web.unavailable names page %r, not a page of build.json::ui" % (app, u))
-    # every other declared page is accounted for: listed as missing in the baseline, and drawn by the page as on the APK only
-    only = apk_only_pages(cfg, web)
-    if only:
-        baseline = os.path.join(root, PARTIAL)
-        missing = (json.load(open(baseline)).get("apps") or {}).get(app) or [] if os.path.isfile(baseline) else []
-        sections = web_root_module().screen_sections(cfg.get("ui") or {})
-        names = {p: label for _, _, leaves in sections for p, label in leaves}
-    for p in only:
-        if p not in missing:
-            bad.append("M3 %s/%s: the page is neither in web.screens_on_web nor listed in %s" % (app, p, PARTIAL))
-        sw = read(os.path.join(wdir, p + ".sem"))
-        if sw is None or not apk_only_state(sw, names.get(p, p)):
-            bad.append("G1 %s/%s: a page not on the web, and the browser run shows no \"on the APK only\" state for it: it vanished from the page" % (app, p))
-        elif web.get("apk_link") and "tag=web_apk_link" not in sw:
-            bad.append("G1 %s/%s: web.apk_link is declared, and the \"on the APK only\" state draws no link" % (app, p))
-        rows.append({"page": p, "declared": "on the APK only"})
-    if web.get("partial") is True:   # #2351 partial mode: only the screens in commonMain are rendered on either side (values_of)
-        pages = [p for p in pages if p in (web.get("screens_on_web") or [])]
     for p in pages:
         row = {"page": p}
         sa, sw = read(os.path.join(adir, p + ".sem")), read(os.path.join(wdir, p + ".sem"))
@@ -505,7 +290,7 @@ def compare(root, app, adir, wdir, report):
         open(os.environ["GITHUB_STEP_SUMMARY"], "a").write(summary)
     for b in bad:
         print("FAIL " + b)
-    print("runtime parity of %s: %d page(s), %d on the APK only, %d violation(s)" % (app, len(pages), len(only), len(bad)))
+    print("runtime parity of %s: %d page(s), %d violation(s)" % (app, len(pages), len(bad)))
     return 1 if bad else 0
 
 
@@ -513,18 +298,10 @@ def main(argv):
     if not argv:
         print(__doc__); return 2
     cmd, a = argv[0], argv[1:]
-    if cmd == "receive" and len(a) == 4:
-        receive(*a); return 0
     root = repo_root()
     if cmd == "pages" and len(a) == 1:
         cfg, _ = load_app(root, a[0].rstrip("/"))
         print("\n".join(leaf_pages(cfg))); return 0
-    if cmd == "fixture" and len(a) == 2:
-        fixture(root, a[0].rstrip("/"), a[1]); return 0
-    if cmd == "android" and len(a) == 2:
-        android(root, a[0].rstrip("/"), os.path.abspath(a[1])); return 0
-    if cmd == "wasm" and len(a) == 3:
-        wasm(root, a[0].rstrip("/"), os.path.abspath(a[1]), a[2]); return 0
     if cmd == "compare" and len(a) == 4:
         return compare(root, a[0].rstrip("/"), a[1], a[2], a[3])
     print(__doc__); return 2

@@ -38,10 +38,10 @@ for d in "$ROOT/1_cicd/src/cicd" "$ROOT/.github/workflows"; do
   if out="$(check "$d")"; then ok "${d#"$ROOT"/}: every cloudy-t-infra action is used from its checkout"; else fail "${d#"$ROOT"/}: $out"; fi
 done
 
-SRC="$ROOT/1_cicd/src/cicd/_ship-wasm.yml"
+SRC="$ROOT/1_cicd/src/cicd/static-web.yml"
 mutant() { # mutant <name> <sed expression>
-  mkdir -p "$W/$1"; sed "$2" "$SRC" > "$W/$1/_ship-wasm.yml"
-  cmp -s "$SRC" "$W/$1/_ship-wasm.yml" && { fail "mutant $1 changed nothing"; return; }
+  mkdir -p "$W/$1"; sed "$2" "$SRC" > "$W/$1/static-web.yml"
+  cmp -s "$SRC" "$W/$1/static-web.yml" && { fail "mutant $1 changed nothing"; return; }
   if check "$W/$1" >/dev/null; then fail "mutant $1 passes the guard"; else ok "mutant $1 is red"; fi
 }
 mutant remote-action 's|uses: ./.fleet-t-infra/.github/actions/fleet-signal|uses: diegonmarcos/cloudy-t-infra/.github/actions/fleet-signal@main|'

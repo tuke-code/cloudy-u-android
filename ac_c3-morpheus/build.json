@@ -49,14 +49,8 @@
     "sections": [{"id": "workflows", "label": "Workflows"}, {"id": "health", "label": "Health"}, {"id": "fleet", "label": "Fleet"}, {"id": "boards", "label": "Boards"}]
   },
   "web": {
-    "_doc": "#2294 Morpheus's web build IS the app: compiled from the same app/src/commonMain the APK compiles (AppRoot), by the WASM-MANAGED jobs of ship-c3-morpheus.yml (_ship-wasm.yml, cloud-android-web-root.py). No per-app web project.",
-    "kind": "wasm",
-    "shared": true,
-    "entry": "com.diegonmarcos.morpheus.AppRoot",
-    "artifact": "C3-Morpheus.wasm.zip",
-    "gh_asset": "C3-Morpheus.wasm.zip",
-    "portal_slug": "c3-morpheus",
-    "size_budget_mb": 20
+    "kind": "none",
+    "reason": "#2463: the web bridge is deleted (owner order); this app is listed in WebApps again when its Kotlin Multiplatform module builds its own wasm."
   },
   "modules": {
     "_doc": "settings.gradle iterates this (FIRE rule 6: never hardcode the list). v1 needs no feature library (`run` will take the trigger client from libs/ops when it is wired). libs:core is linked for one reason, #743 fleet mesh membership: without it this app is invisible to every other member and holds no CONSTELLATION_DATA.",

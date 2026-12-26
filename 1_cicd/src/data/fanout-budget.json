@@ -153,11 +153,6 @@
       "ticket": "#1783"
     },
     {
-      "glob": "ab_cloud-libs-shared/web/**",
-      "reason": "the shared Kotlin/Wasm web root is compiled by the 17 wasm page workflows",
-      "ticket": "#1783"
-    },
-    {
       "glob": "ac_c3-morpheus/build.json",
       "reason": "module declaration (libs:fleet-endpoints + libs:fleet-endpoints-android) that libs:bottomnav's new api dependency needs in this app's module graph; the same push already ships it through the lib",
       "ticket": "#2140"

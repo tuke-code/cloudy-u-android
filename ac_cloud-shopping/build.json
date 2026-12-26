@@ -36,15 +36,8 @@
     "log_sink_stream": "cloud-shopping"
   },
   "web": {
-    "_doc": "#2216 Cloud Shopping's wasm IS the app: compiled from the same app/src/commonMain the APK compiles (AppRoot, called by MainActivity and by the generated web host), with the libs of the module map, by the WASM-MANAGED jobs of ship-cloud-shopping.yml (_ship-wasm.yml, cloud-android-web-root.py). No per-app web project. docs: the documents the page bundles (ui: the nav declaration; shop: the same mock data file the debug APK packs as an asset).",
-    "kind": "wasm",
-    "shared": true,
-    "entry": "com.diegonmarcos.cloudshopping.AppRoot",
-    "artifact": "Cloud-Shopping.wasm.zip",
-    "gh_asset": "Cloud-Shopping.wasm.zip",
-    "portal_slug": "cloud-shopping",
-    "size_budget_mb": 20,
-    "docs": {"ui": "build.json::ui", "shop": "app/src/debug/assets/shop/shop.json"}
+    "kind": "none",
+    "reason": "#2463: the web bridge is deleted (owner order); this app is listed in WebApps again when its Kotlin Multiplatform module builds its own wasm."
   },
 
   "release": {

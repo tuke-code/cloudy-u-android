@@ -217,21 +217,8 @@
     }
   },
   "web": {
-    "_doc": "#2353 Cloud Tools Small LLMs' web build IS the app, in partial mode (#2351): compiled from the APK's own app/src/commonMain (and tools-core) by the WASM-MANAGED job of ship-cloud-tools-small-llms.yml, from the same commit as the APK. screens_on_web lists the pages of build.json::ui in commonMain; every other one is listed as \"on the APK only\" (web-partial-baseline.json). docs: the public files the Cloud Store serves the APK as runtime datasets.",
-    "kind": "wasm",
-    "shared": true,
-    "partial": true,
-    "screens_on_web": ["small", "medium", "retrieval", "ml_lite", "ml_tiny"],
-    "entry": "com.diegonmarcos.cloudtoolssmallllms.AppRoot",
-    "docs": {
-      "tools-models": "../data/fleet/app/com.diegonmarcos.cloudtoolssmallllms/tools-models.json",
-      "constellation-fleet": "../aa_cloud-superapp/data/constellation-fleet.json",
-      "ml-pages": "build.json::ui.ml_pages"
-    },
-    "artifact": "Cloud-Tools-Small-LLMs.wasm.zip",
-    "gh_asset": "Cloud-Tools-Small-LLMs.wasm.zip",
-    "portal_slug": "cloud-tools-small-llms",
-    "size_budget_mb": 20
+    "kind": "none",
+    "reason": "#2463: the web bridge is deleted (owner order); this app is listed in WebApps again when its Kotlin Multiplatform module builds its own wasm."
   },
   "tests": {
     "_doc": "Read by 1_cicd/dist/scripts/cloud-android-test-engine.sh, which the ship workflow runs before it builds.",

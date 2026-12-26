@@ -71,18 +71,8 @@
     "sections": [{"id": "dashboard", "label": "Dashboard"}]
   },
   "web": {
-    "_doc": "#2294 Watchdog's web build IS the app: compiled from the same app/src/commonMain the APK compiles (AppRoot), by the WASM-MANAGED jobs of ship-c3-watchdog.yml (_ship-wasm.yml, cloud-android-web-root.py). No per-app web project.",
-    "kind": "wasm",
-    "shared": true,
-    "entry": "com.diegonmarcos.watchdog.AppRoot",
-    "artifact": "C3-Watchdog.wasm.zip",
-    "gh_asset": "C3-Watchdog.wasm.zip",
-    "portal_slug": "c3-watchdog",
-    "fetch_assets": {
-      "_doc": "Assets the APK build downloads rather than commits (libs:watchdog fetchWatchdogUi): the page bundles the same public release file.",
-      "watchdog-app.html": "https://github.com/diegonmarcos/cloudy-u-linux/releases/download/c3-watchdog-latest/c3-watchdog-app.html"
-    },
-    "size_budget_mb": 20
+    "kind": "none",
+    "reason": "#2463: the web bridge is deleted (owner order); this app is listed in WebApps again when its Kotlin Multiplatform module builds its own wasm."
   },
   "modules": {
     "_doc": "settings.gradle iterates this (FIRE rule 6: never hardcode the list). `dir` is how a module is SHARED by reference rather than copied: the lib lives once in ab_cloud-libs-shared/libs and every app points at that one directory, so a fix lands in all of them at build time.",
