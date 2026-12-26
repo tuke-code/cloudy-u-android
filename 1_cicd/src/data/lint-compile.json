@@ -602,7 +602,12 @@
    "keyboard": {
     "root": "ac_cloud-keyboard",
     "libs": [
-     "keyboard",
+     "keyboard"
+    ]
+   },
+   "writer": {
+    "root": "ac_cloud-keyboard",
+    "libs": [
      "writer-ui"
     ]
    },
