@@ -19,7 +19,7 @@ for f in glob.glob(sys.argv[2] + "/[!_]*.yml"):
         want.add(n.group(1))
 if want and sys.argv[3:]:
     block = "    workflows:\n" + "".join(f'      - "{n}"\n' for n in sorted(want))
-    open(sys.argv[1], "w", encoding="utf-8").write(re.sub(r'    workflows:\n(      - .*\n)+', lambda _: block, text, count=1))
+    open(sys.argv[1], "w", encoding="utf-8").write(re.sub(r'    workflows:\n(      - .*\n)*', lambda _: block, text, count=1))
 elif not want or want != listed:
     sys.exit(f"missing from the list: {sorted(want - listed)}; listed but no publisher: {sorted(listed - want)}")
 PY
