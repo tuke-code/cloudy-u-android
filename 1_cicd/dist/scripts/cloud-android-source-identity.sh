@@ -389,7 +389,7 @@ _test_sets() {
     # the APK identity only: a wasm asset's identity (--paths-from, the wasm gates) is MADE of wasmJsMain and keeps it
     _wasm_set="|wasmJsMain"; [ -z "$PATHS_FROM" ] || _wasm_set=""
     git -C "$ROOT" ls-tree -r -d --name-only HEAD -- "$1" 2>/dev/null \
-        | grep -E "(^|/)src/(test|androidTest$_wasm_set)\$" | while IFS= read -r d; do
+        | grep -E "(^|/)src/(test|androidUnitTest|androidTest$_wasm_set)\$" | while IFS= read -r d; do
         m="${d%/src/*}"; ss="${d##*/}"
         files="$(git -C "$ROOT" ls-tree --name-only HEAD -- "$m/build.gradle" "$m/build.gradle.kts" 2>/dev/null)"
         [ -n "$files" ] || continue

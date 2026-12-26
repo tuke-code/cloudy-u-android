@@ -522,7 +522,7 @@ W="$(mktemp -d)"; trap 'rm -rf "$W"' EXIT
 mkdir -p "$W/base/ac_cloud-me" "$W/base/ab_cloud-libs-shared/libs/bottomnav/src"
 for l in ui-nav-bars; do mkdir -p "$W/base/ab_cloud-libs-shared/libs/$l/src"; cp -r "$APP/../ab_cloud-libs-shared/libs/$l/src/main" "$APP/../ab_cloud-libs-shared/libs/$l/src/commonMain" "$W/base/ab_cloud-libs-shared/libs/$l/src/"; done
 mkdir -p "$W/base/ab_cloud-libs-shared/libs/ui-icons/src" "$W/base/fleet-private-data"
-cp -r "$APP/../ab_cloud-libs-shared/libs/ui-icons/src/main" "$APP/../ab_cloud-libs-shared/libs/ui-icons/src/commonMain" "$W/base/ab_cloud-libs-shared/libs/ui-icons/src/"
+cp -r "$APP/../ab_cloud-libs-shared/libs/ui-icons/src/androidMain" "$APP/../ab_cloud-libs-shared/libs/ui-icons/src/commonMain" "$W/base/ab_cloud-libs-shared/libs/ui-icons/src/"
 cp "$APP/../fleet-private-data/fleet-config.json" "$W/base/fleet-private-data/"   # #1566 fleet-private: CI materialises it
 cp -r "$APP/build.json" "$APP/app" "$APP/data" "$W/base/ac_cloud-me/" 2>/dev/null
 rm -rf "$W/base/ac_cloud-me/app/build"

@@ -53,6 +53,6 @@ private fun glyph(name: String, mirrored: Boolean, what: String): ImageVector = 
     b.build()
 }
 
-internal fun filledGlyph(name: String): ImageVector = glyph(name, false, "filled")
+internal actual fun filledGlyph(name: String): ImageVector = glyph(name, false, "filled")
 
-internal fun filledMirroredGlyph(name: String): ImageVector = glyph(name, true, "filledMirrored")
+internal actual fun filledMirroredGlyph(name: String): ImageVector = glyph(name, true, "filledMirrored")

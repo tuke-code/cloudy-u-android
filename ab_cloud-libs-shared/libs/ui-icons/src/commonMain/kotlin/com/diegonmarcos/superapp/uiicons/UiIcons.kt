@@ -16,6 +16,11 @@ import androidx.compose.ui.unit.dp
  */
 public class UiIcon(public val vector: ImageVector, public val tinted: Boolean = true)
 
+// #2463 the platform seams: androidMain answers with material-icons-extended, wasmJsMain with the same glyph paths.
+internal expect fun outlined(name: String): ImageVector
+internal expect fun filledGlyph(name: String): ImageVector
+internal expect fun filledMirroredGlyph(name: String): ImageVector
+
 /**
  * #2207 the Material glyphs come through the platform seam `outlined(name)` (Android: androidx.compose.material.icons.outlined; the wasm page: the same glyph paths, since the
  * extended icon set is not a wasm dependency), so this catalog is one file on both targets.

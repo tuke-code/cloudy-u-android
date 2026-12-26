@@ -6,7 +6,7 @@ import androidx.compose.material.icons.filled.*
 import androidx.compose.ui.graphics.vector.ImageVector
 
 /** #2216 the Android side of the filled-glyph seam declared in UiIcons.kt ([UiIcons.filled]): the androidx.compose.material.icons object itself, so the APK draws what it drew before. */
-internal fun filledGlyph(name: String): ImageVector = when (name) {
+internal actual fun filledGlyph(name: String): ImageVector = when (name) {
     "Storage" -> Icons.Filled.Storage
     "AutoAwesome" -> Icons.Filled.AutoAwesome
     "ArrowDropDown" -> Icons.Filled.ArrowDropDown
@@ -37,7 +37,7 @@ internal fun filledGlyph(name: String): ImageVector = when (name) {
 }
 
 /** #2216 the Android side of [UiIcons.filledMirrored]: Icons.AutoMirrored.Filled. */
-internal fun filledMirroredGlyph(name: String): ImageVector = when (name) {
+internal actual fun filledMirroredGlyph(name: String): ImageVector = when (name) {
     "ViewQuilt" -> Icons.AutoMirrored.Filled.ViewQuilt
     "MenuBook" -> Icons.AutoMirrored.Filled.MenuBook
     "ArrowBack" -> Icons.AutoMirrored.Filled.ArrowBack

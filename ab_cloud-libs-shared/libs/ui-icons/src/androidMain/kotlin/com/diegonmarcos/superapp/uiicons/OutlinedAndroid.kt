@@ -5,7 +5,7 @@ import androidx.compose.material.icons.outlined.*
 import androidx.compose.ui.graphics.vector.ImageVector
 
 /** #2207 the Android side of the icon seam declared in UiIcons.kt: a Material Outlined glyph by its Compose name (the catalog is generated from the names UiIcons asks for). */
-internal fun outlined(name: String): ImageVector = when (name) {
+internal actual fun outlined(name: String): ImageVector = when (name) {
         "AccessTime" -> Icons.Outlined.AccessTime
         "AccessibilityNew" -> Icons.Outlined.AccessibilityNew
         "AccountBalance" -> Icons.Outlined.AccountBalance

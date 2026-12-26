@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """filled-wasm -- #2216 regenerate src/wasmJsMain/.../FilledWasm.kt, the browser side of UiIcons.filled / filledMirrored.
 
-The glyph list is the Android side (src/main/.../FilledAndroid.kt: every `"<Name>" -> Icons.Filled.<Name>` and `Icons.AutoMirrored.Filled.<Name>`), so
+The glyph list is the Android side (src/androidMain/.../FilledAndroid.kt: every `"<Name>" -> Icons.Filled.<Name>` and `Icons.AutoMirrored.Filled.<Name>`), so
 the two twins always hold the same names. Each glyph's path data is the Material Icons filled set (materialicons/24px, the set
 androidx.compose.material.icons.filled is generated from), read from the @material-design-icons/svg package (pinned version) on jsDelivr.
 
@@ -12,7 +12,7 @@ import os, re, sys, urllib.request
 PKG = "@material-design-icons/svg@0.14.13"
 HERE = os.path.dirname(os.path.abspath(__file__))
 LIB = os.path.dirname(HERE)
-ANDROID = os.path.join(LIB, "src/main/kotlin/com/diegonmarcos/superapp/uiicons/FilledAndroid.kt")
+ANDROID = os.path.join(LIB, "src/androidMain/kotlin/com/diegonmarcos/superapp/uiicons/FilledAndroid.kt")
 OUT = os.path.join(LIB, "src/wasmJsMain/kotlin/com/diegonmarcos/superapp/uiicons/FilledWasm.kt")
 
 
@@ -45,8 +45,8 @@ def main():
           "    val paths = FILLED[name] ?: throw IllegalArgumentException(\"UiIcons.$what: no Material filled glyph $name in the seam (add it to FilledAndroid.kt and FilledWasm.kt)\")",
           "    val b = ImageVector.Builder(name = \"Filled.$name\", defaultWidth = 24.dp, defaultHeight = 24.dp, viewportWidth = 24f, viewportHeight = 24f, autoMirror = mirrored)",
           "    paths.forEach { b.addPath(pathData = addPathNodes(it), fill = SolidColor(Color.Black)) }", "    b.build()", "}", "",
-          "internal fun filledGlyph(name: String): ImageVector = glyph(name, false, \"filled\")", "",
-          "internal fun filledMirroredGlyph(name: String): ImageVector = glyph(name, true, \"filledMirrored\")", ""]
+          "internal actual fun filledGlyph(name: String): ImageVector = glyph(name, false, \"filled\")", "",
+          "internal actual fun filledMirroredGlyph(name: String): ImageVector = glyph(name, true, \"filledMirrored\")", ""]
     open(OUT, "w").write("\n".join(w))
     print("FilledWasm.kt: %d filled + %d auto-mirrored glyphs" % (len(filled), len(mirrored)))
 

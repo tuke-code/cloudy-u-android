@@ -192,7 +192,7 @@ private val OUTLINED: Map<String, List<String>> = mapOf(
 
 private val CACHE = HashMap<String, ImageVector>()
 
-internal fun outlined(name: String): ImageVector = CACHE.getOrPut(name) {
+internal actual fun outlined(name: String): ImageVector = CACHE.getOrPut(name) {
     val b = ImageVector.Builder(name = name, defaultWidth = 24.dp, defaultHeight = 24.dp, viewportWidth = 24f, viewportHeight = 24f)
     (OUTLINED[name] ?: OUTLINED.getValue("Tab")).forEach { b.addPath(pathData = addPathNodes(it), fill = SolidColor(Color.Black)) }
     b.build()
